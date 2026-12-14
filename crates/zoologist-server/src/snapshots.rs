@@ -188,6 +188,7 @@ fn locate_job(snap: &Snap) -> (DetectJob, oneshot::Receiver<DetectResult>) {
     let job = DetectJob {
         frame: snap.frame.clone(),
         regions: vec![full],
+        whole_picture: false,
         reply: tx,
     };
     (job, rx)

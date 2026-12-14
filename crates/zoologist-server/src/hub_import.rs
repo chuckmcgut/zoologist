@@ -7,7 +7,7 @@
 //! camera, timed from the recording's start. The downloaded file is the clip of every event
 //! found in it. Detection jobs use the pool's low-priority queue, so live cameras never wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -46,9 +46,11 @@ const ERROR_BACKOFF: Duration = Duration::from_secs(60);
 /// - several tracks of the same label become one event (earliest start, latest end, best
 ///   score, the best crops of all of them): at a few frames per second a close, fast object
 ///   often breaks its track, and one trigger rarely shows two separate objects of one kind.
+///   Tracks that moved go before tracks that did not, however well those scored.
 pub fn merge_recording_events(updates: Vec<EventUpdate>, max_crops: usize) -> Vec<EventUpdate> {
     let mut labels: HashMap<EventKey, Label> = HashMap::new();
     let mut scores: HashMap<EventKey, f32> = HashMap::new();
+    let mut moving: HashSet<EventKey> = HashSet::new();
     for u in &updates {
         match u {
             EventUpdate::Started {
@@ -57,8 +59,16 @@ pub fn merge_recording_events(updates: Vec<EventUpdate>, max_crops: usize) -> Ve
                 labels.insert(key.clone(), *label);
                 scores.entry(key.clone()).or_insert(*score);
             }
-            EventUpdate::Ended { key, top_score, .. } => {
+            EventUpdate::Ended {
+                key,
+                top_score,
+                moved,
+                ..
+            } => {
                 scores.insert(key.clone(), *top_score);
+                if *moved {
+                    moving.insert(key.clone());
+                }
             }
             EventUpdate::Updated { .. } => {}
         }
@@ -70,10 +80,8 @@ pub fn merge_recording_events(updates: Vec<EventUpdate>, max_crops: usize) -> Ve
         if *label == Label::Motion {
             continue;
         }
-        let score = scores.get(key).copied().unwrap_or(0.0);
-        let better = primary
-            .get(label)
-            .is_none_or(|p| score > scores.get(p).copied().unwrap_or(0.0));
+        let rank = |k: &EventKey| (moving.contains(k), scores.get(k).copied().unwrap_or(0.0));
+        let better = primary.get(label).is_none_or(|p| rank(key) > rank(p));
         if better {
             primary.insert(*label, key.clone());
         }
@@ -124,7 +132,12 @@ pub fn merge_recording_events(updates: Vec<EventUpdate>, max_crops: usize) -> Ve
             span.start = span.start.min(start);
             span.end = span.end.max(*ended_at);
             span.top = span.top.max(*top_score);
-            span.crops.extend(crops.iter().cloned());
+            // Something that never moved beside a moving animal is a stump or a patch of light:
+            // its pictures would only outvote the animal's.
+            let best_moves = primary.get(label).is_some_and(|p| moving.contains(p));
+            if !best_moves || moving.contains(key) {
+                span.crops.extend(crops.iter().cloned());
+            }
             span.moved |= *moved;
         }
     }
@@ -691,6 +704,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ended, (t(8), 0.95, 3));
+    }
+
+    #[test]
+    fn a_moving_animal_goes_before_a_better_scoring_stump() {
+        let mut stump = event(1, Label::Animal, 0, 9, 0.95);
+        if let Some(EventUpdate::Ended { moved, .. }) = stump.last_mut() {
+            *moved = false;
+        }
+        let mut ups = stump.clone();
+        ups.extend(event(2, Label::Animal, 3, 6, 0.7));
+        let out = merge_recording_events(ups, 3);
+        let Some(EventUpdate::Ended {
+            key: k,
+            crops,
+            moved,
+            ..
+        }) = out.last()
+        else {
+            panic!("no end: {out:?}");
+        };
+        assert_eq!(*k, key(2, false));
+        assert!(*moved);
+        assert_eq!(crops.len(), 1, "the stump's picture has no vote");
+        assert_eq!(crops[0].score, 0.7);
+        // On its own it stays; the species step decides what it is.
+        assert_eq!(merge_recording_events(stump, 3).len(), 2);
     }
 
     #[test]

@@ -81,6 +81,17 @@ pub fn tile_regions(frame_w: u32, frame_h: u32) -> Vec<PixelRect> {
         .collect()
 }
 
+/// When a region is the whole, non-square picture (motion all over it), adds [`tile_regions`].
+/// Shrunk to the detector's input, a panorama loses its small animals; the whole picture stays in
+/// the list for a vehicle or a person filling it.
+pub fn add_tiles(mut regions: Vec<PixelRect>, frame_w: u32, frame_h: u32) -> Vec<PixelRect> {
+    let whole = full_frame(frame_w, frame_h);
+    if frame_w != frame_h && regions.contains(&whole) {
+        regions.extend(tile_regions(frame_w, frame_h));
+    }
+    regions
+}
+
 /// Groups boxes whose slightly expanded versions touch, returning each group's bounding box.
 fn cluster(boxes: &[BBox]) -> Vec<BBox> {
     let mut groups: Vec<BBox> = Vec::new();
@@ -313,5 +324,21 @@ mod tests {
         assert_eq!(tile_regions(640, 640).len(), 1);
         assert_eq!(tile_regions(360, 640).len(), 2);
         assert!(tile_regions(0, 10).is_empty());
+    }
+
+    #[test]
+    fn motion_all_over_a_panorama_is_also_looked_at_in_tiles() {
+        let whole = full_frame(1536, 432);
+        let regions = add_tiles(vec![whole], 1536, 432);
+        assert_eq!(regions.len(), 5);
+        assert_eq!(regions[0], whole, "the whole picture stays");
+        let part = PixelRect {
+            x: 0,
+            y: 0,
+            w: 432,
+            h: 432,
+        };
+        assert_eq!(add_tiles(vec![part], 1536, 432), vec![part]);
+        assert_eq!(add_tiles(vec![full_frame(640, 640)], 640, 640).len(), 1);
     }
 }

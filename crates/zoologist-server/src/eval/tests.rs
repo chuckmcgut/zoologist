@@ -109,6 +109,7 @@ fn a_corrected_species_is_matched_loosely_and_only_when_named() {
     let expect = Expect::for_event(&e);
     assert!(expect.met_by(&[found(Label::Animal, Some("white-tailed deer"))], true));
     assert!(!expect.met_by(&[found(Label::Animal, Some("gray fox"))], true));
+    assert!(same_name("White Tailed Deer", "White-tailed deer"));
     assert!(
         expect.met_by(&[found(Label::Animal, None)], false),
         "without the classifier only the label counts"

@@ -10,7 +10,7 @@ use zoologist_video::snapshot::LatestFrame;
 use zoologist_vision::events::{EventManager, EventUpdate};
 use zoologist_vision::motion::MotionDetector;
 use zoologist_vision::pool::{DetectJob, DetectorHandle};
-use zoologist_vision::regions::{select_regions, tile_regions};
+use zoologist_vision::regions::{add_tiles, select_regions, tile_regions};
 use zoologist_vision::tracker::Tracker;
 
 use crate::app::AnalysisStats;
@@ -108,14 +108,19 @@ pub fn spawn_analysis(
                 } else if tiles {
                     tile_regions(frame.width, frame.height)
                 } else {
-                    select_regions(
+                    let picked = select_regions(
                         &boxes,
                         &keep,
                         frame.width,
                         frame.height,
                         model_size,
                         config.inference.max_regions_per_frame,
-                    )
+                    );
+                    if options.background {
+                        add_tiles(picked, frame.width, frame.height)
+                    } else {
+                        picked
+                    }
                 };
                 if !boxes.is_empty() {
                     last_motion = Some(now);
@@ -137,6 +142,7 @@ pub fn spawn_analysis(
                         let job = DetectJob {
                             frame: frame.clone(),
                             regions,
+                            whole_picture: true,
                             reply: tx,
                         };
                         if options.background {

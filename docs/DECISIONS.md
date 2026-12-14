@@ -631,3 +631,35 @@ narrow one down.
 - **Checked** with `eval` on the 153 test cases and the VM's 0.1.17 config: the same as 0.1.16
   (43 of 53 marks right, 86 of 100 unmarked events unchanged), nothing worse. The test clips are
   short, so the cases do not show the gain; the unit test does.
+
+## 44. 2026-12-13: Finding and naming more animals in Hub recordings
+
+- **Problem.** Animals on the battery cameras were sometimes filed as motion. MegaDetector gives an
+  empty, evenly lit road an "animal" box as big as the picture, with scores above 0.9. That box
+  swallowed the real one when overlapping boxes were merged, or beat it as the bigger view, so
+  SpeciesNet was shown an empty road and said "nothing there". A red fox in plain view was lost
+  this way. `eval` never showed it because it did not merge a recording's tracks as the importer does.
+  Also, after the first 2 seconds, motion all over a panorama was looked at only as one shrunken
+  picture, in which a distant deer is too small to find.
+- **Decision.**
+  - An "animal" box covering more than 75 % of a camera's picture is dropped before boxes are merged.
+    None of the last 500 events' real animals covered more than 60 %. A cut-out around an animal
+    (the sharp second look) is exempt, as are vehicles and people.
+  - When a recording's tracks are merged, those that moved go before those that did not, and only
+    their pictures vote on the species.
+  - When motion covers a whole panorama in a recording, the tiles are looked at as well.
+  - A picture's quality also counts how crisp it is, not only its score and size (all cameras).
+  - `eval` and `replay` merge a recording's tracks like the importer.
+- **Tried and dropped.** Six pictures per recording instead of three: one more of 132 right on top of
+  the crispness change, within the noise, for twice the species work.
+- **Checked** with `eval`, old against new:
+  - 132 recent recordings: 118 came out as expected before, 125 now. Most of the gain is deer that
+    were unnamed or motion. One deer lost its name.
+  - 180 corpus cases, all cameras: 150 before, 151 now. The RTSP and thermal cameras pass and fail
+    exactly the same cases. `eval` now ignores hyphens in names ("White Tailed Deer"); no case of
+    the old run failed for that alone.
+  - 4 animals known to be missed: 1 found before, 2 now. A fox leaving at the edge and ears against
+    the lens are still filed as motion.
+  - Two cases count as failures but are right: both were down as "nothing", and a deer stands in each.
+- **Cost.** Analysing a recording takes about twice as long. It runs at low priority behind the live
+  cameras, which do no extra detector work.

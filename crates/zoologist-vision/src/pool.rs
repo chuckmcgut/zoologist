@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use tokio::sync::oneshot;
 use zoologist_core::yuv::{PixelRect, RgbCropper};
-use zoologist_core::{BBox, Detection, Frame};
+use zoologist_core::{BBox, Detection, Frame, Label};
 
 use crate::detector::{DetectorError, DetectorModel, NMS_IOU};
 use crate::regions::region_to_frame;
@@ -40,6 +40,9 @@ impl ObjectDetector for DetectorModel {
 pub struct DetectJob {
     pub frame: Frame,
     pub regions: Vec<PixelRect>,
+    /// The frame is a camera's whole picture: an "animal" covering nearly all of it is a
+    /// mistake ([`WHOLE_PICTURE`]). Off for a cut-out around an animal, which it may well fill.
+    pub whole_picture: bool,
     pub reply: oneshot::Sender<DetectResult>,
 }
 
@@ -305,7 +308,20 @@ fn run_job(
             Err(e) => tracing::warn!(camera = %job.frame.camera_id, "detection failed: {e}"),
         }
     }
+    if job.whole_picture {
+        drop_whole_picture_animals(&mut all);
+    }
     merge_regions(all)
+}
+
+/// An "animal" box covering more than this share of the picture is not an animal. MegaDetector
+/// gives an empty, evenly lit road such a box with scores above 0.9.
+const WHOLE_PICTURE: f32 = 0.75;
+
+/// Removes "animal" boxes covering nearly the whole picture. This has to happen before
+/// [`merge_regions`], where such a box would swallow the real animal inside it.
+fn drop_whole_picture_animals(dets: &mut Vec<Detection>) {
+    dets.retain(|d| d.label != Label::Animal || d.bbox.area() <= WHOLE_PICTURE);
 }
 
 /// Same-label boxes whose overlap covers more than this share of the smaller box are one
@@ -374,6 +390,16 @@ mod merge_tests {
     }
 
     #[test]
+    fn an_animal_as_big_as_the_picture_never_swallows_the_real_one() {
+        let road = det(Label::Animal, 0.95, (0.0, 0.0, 1.0, 0.98));
+        let fox = det(Label::Animal, 0.8, (0.4, 0.5, 0.5, 0.7));
+        let truck = det(Label::Vehicle, 0.9, (0.0, 0.0, 1.0, 1.0));
+        let mut dets = vec![road, fox.clone(), truck.clone()];
+        drop_whole_picture_animals(&mut dets);
+        assert_eq!(dets, vec![fox, truck], "a vehicle may fill the picture");
+    }
+
+    #[test]
     fn one_object_with_two_labels_keeps_the_stronger() {
         let person = det(Label::Person, 0.95, (0.6, 0.2, 0.8, 0.9));
         let animal = det(Label::Animal, 0.5, (0.61, 0.21, 0.8, 0.9));
@@ -435,6 +461,7 @@ mod tests {
             DetectJob {
                 frame: frame(camera),
                 regions,
+                whole_picture: true,
                 reply: tx,
             },
             rx,

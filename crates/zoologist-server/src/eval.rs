@@ -348,9 +348,11 @@ fn summarise(found: &[&Found]) -> String {
         .join(", ")
 }
 
-/// "deer" and "White-tailed Deer" are the same answer; "fox" and "red fox" too.
+/// "deer" and "White-tailed Deer" are the same answer; "fox" and "red fox" too, and so are
+/// "White Tailed Deer" and "White-tailed deer".
 fn same_name(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
+    let plain = |s: &str| s.trim().to_lowercase().replace('-', " ");
+    let (a, b) = (plain(a), plain(b));
     !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a))
 }
 

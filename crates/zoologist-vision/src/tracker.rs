@@ -472,7 +472,7 @@ fn add_crop(track: &mut Track, max_crops: usize, frame: &Frame, det: &Detection)
         frame: frame.clone(),
         bbox: det.bbox,
         score: det.score,
-        quality: det.score * det.bbox.area().sqrt(),
+        quality: det.score * det.bbox.area().sqrt() * clarity(frame, &det.bbox),
         sharp: false,
     };
     let previous_best = track.crops.first().map(|c| c.quality);
@@ -488,6 +488,43 @@ fn add_crop(track: &mut Track, max_crops: usize, frame: &Frame, det: &Detection)
     track.crops.sort_by(|a, b| b.quality.total_cmp(&a.quality));
     track.crops.truncate(max_crops);
     previous_best.is_none_or(|q| track.crops[0].quality > q)
+}
+
+/// The middle [`crispness`] of 542 animal pictures from the Hub cameras' recordings.
+const TYPICAL_CRISPNESS: f32 = 0.4;
+
+/// What a picture's crispness multiplies its quality by: near 0 for a featureless smear, 1 for a
+/// typical picture, at most 2. Without it the biggest box wins, and that is often the blurred
+/// animal rushing past or the first, badly compressed frame of a recording.
+fn clarity(frame: &Frame, bbox: &BBox) -> f32 {
+    crispness(frame, bbox).map_or(1.0, |c| 2.0 * c / (c + TYPICAL_CRISPNESS))
+}
+
+/// How crisp the picture is inside `bbox`: fine detail (the mean absolute Laplacian of the
+/// brightness) relative to the contrast there, so a dark picture is not mistaken for a blurred
+/// one. `None` for a box too small to tell.
+fn crispness(frame: &Frame, bbox: &BBox) -> Option<f32> {
+    let (x, y, w, h) = bbox.clamp().to_pixels(frame.width, frame.height);
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    if w < 3 || h < 3 {
+        return None;
+    }
+    let (plane, stride) = (frame.y_plane(), frame.width as usize);
+    let at = |px: usize, py: usize| f32::from(plane[py * stride + px]);
+    let (mut detail, mut sum, mut squares) = (0.0f64, 0.0f64, 0.0f64);
+    for py in y + 1..y + h - 1 {
+        for px in x + 1..x + w - 1 {
+            let c = at(px, py);
+            let l = 4.0 * c - at(px - 1, py) - at(px + 1, py) - at(px, py - 1) - at(px, py + 1);
+            detail += f64::from(l.abs());
+            sum += f64::from(c);
+            squares += f64::from(c * c);
+        }
+    }
+    let n = ((w - 2) * (h - 2)) as f64;
+    let deviation = (squares / n - (sum / n).powi(2)).max(0.0).sqrt();
+    // The 4 keeps sensor noise on an even surface from counting as detail.
+    Some((detail / n / (deviation + 4.0)) as f32)
 }
 
 fn median(values: &[f32]) -> f32 {
@@ -949,6 +986,47 @@ mod tests {
         assert_eq!(slots.len(), 3, "crops must come from different seconds");
         // The biggest (latest) view is the best one.
         assert_eq!(crops[0].frame.captured_at, t(19 * 200));
+    }
+
+    /// A 64×64 frame with vertical stripes; `soft` blurs them into a gentle wave.
+    fn striped(ms: i64, soft: bool) -> Frame {
+        let mut i420 = vec![128u8; 64 * 64 * 3 / 2];
+        for (i, v) in i420[..64 * 64].iter_mut().enumerate() {
+            let x = (i % 64) as f32;
+            *v = if soft {
+                (100.0 + 50.0 * (x * std::f32::consts::TAU / 32.0).sin()) as u8
+            } else if (i % 64) / 4 % 2 == 0 {
+                50
+            } else {
+                150
+            };
+        }
+        Frame {
+            width: 64,
+            height: 64,
+            i420: Arc::new(i420),
+            ..frame(ms)
+        }
+    }
+
+    #[test]
+    fn a_crisp_view_beats_a_slightly_bigger_blurred_one() {
+        let b = BBox::new(0.1, 0.1, 0.9, 0.9);
+        let sharp = crispness(&striped(0, false), &b).unwrap();
+        let soft = crispness(&striped(0, true), &b).unwrap();
+        assert!(sharp > 3.0 * soft, "{sharp} against {soft}");
+        assert_eq!(crispness(&frame(0), &b), None, "too small to tell");
+
+        let mut tr = tracker();
+        for i in 0..10 {
+            let blurred = i >= 5;
+            let size = if blurred { 0.6 } else { 0.5 };
+            let d = det(Label::Animal, 0.2, 0.2, size, 0.9);
+            let f = striped(i * 200, blurred);
+            tr.update(f.captured_at, &f, &[d]);
+        }
+        let best = &tr.tracks()[0].crops[0];
+        assert!(best.frame.captured_at < t(1000), "the crisp first second");
     }
 
     #[test]

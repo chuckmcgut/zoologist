@@ -147,6 +147,11 @@ impl ClipAnalyser {
         };
         let (updates, _) =
             analyse_recording(&config, camera, &detector, info, samples, start, options)?;
+        let updates = if hub_clip {
+            crate::hub_import::merge_recording_events(updates, config.species.max_crops_per_event)
+        } else {
+            updates
+        };
         let still_as_motion = config.species.still_unnamed_as_motion;
         let learn = config.species.learn_from_marks;
         let mut open: HashMap<EventKey, (usize, Option<BBox>)> = HashMap::new();
