@@ -359,6 +359,7 @@ fn animal_crops(
         samples,
         e.started_at,
         options,
+        None,
     )?;
     let max = config.species.max_crops_per_event;
     let updates = merge_recording_events(updates, max);

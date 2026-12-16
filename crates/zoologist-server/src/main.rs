@@ -57,10 +57,21 @@ fn main() -> ExitCode {
             config,
             hub,
             out,
+            channel,
+            at: Some(at),
+            ..
+        } => with_config(&config, |cfg| {
+            zoologist_server::hub_test::fetch_at(&cfg, &hub, &out, channel, &at)
+        }),
+        Command::HubTest {
+            config,
+            hub,
+            out,
             no_download,
             channel,
             days,
             snap,
+            at: None,
         } => with_config(&config, |cfg| {
             zoologist_server::hub_test::hub_test(
                 &cfg,
@@ -85,9 +96,18 @@ fn main() -> ExitCode {
             min_movement,
             species,
             main,
+            main_offset,
             clips,
         } => with_config(&config, |cfg| {
-            zoologist_server::replay::replay(cfg, &camera, &clips, min_movement, species, main)
+            zoologist_server::replay::replay(
+                cfg,
+                &camera,
+                &clips,
+                min_movement,
+                species,
+                main,
+                main_offset,
+            )
         }),
         Command::Corpus {
             server,

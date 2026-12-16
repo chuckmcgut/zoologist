@@ -663,3 +663,38 @@ narrow one down.
   - Two cases count as failures but are right: both were down as "nothing", and a deer stands in each.
 - **Cost.** Analysing a recording takes about twice as long. It runs at low priority behind the live
   cameras, which do no extra detector work.
+
+## 45. 2026-12-16: A sharp look at small motion on live Hub cameras
+
+- **Problem.** A marten visited the container three times one night (Reolink showed it) and Zoologist
+  made no event. Motion found it every time and the right spot went to the detector. But in the
+  1536×432 sub stream the marten is about 30 pixels long and washed out by the infrared light, and
+  the detector gave 0.35 at most, in a few frames. In the 7680×2160 main stream it is 150 pixels
+  long and the detector is sure of it (0.75 to 0.88).
+- **Decision.** `inference.sharp_look_seconds` (3 by default, 0 turns it off). On a live camera
+  behind a Reolink Home Hub, while motion has gone on for half a second and the detector has found
+  nothing it is sure of (below `min_event_score`), a full-resolution snapshot is taken every 3 s
+  (every 1.5 s while looks find an animal). Square areas around the motion are cut out of it,
+  at least 3 detector inputs wide (960 pixels for the 320 detector), and only where the detector sees
+  the motion at least 1.5 times sharper than in the sub stream, so large motion is not looked at
+  again. At most 2 areas per look; where an animal being followed was last seen comes first.
+  - An animal found there counts only if its box overlaps the motion, and it counts as two
+    detections: two looks, or one look and one sub-stream detection, can make an event.
+  - Looks seconds apart may match a track whose box only touches the new one (a marten turning has
+    an overlap of 0.26, below the usual 0.3).
+  - The event's pictures still come from the sub stream. The sharp views go to the species
+    classifier with the other crops, and the best is kept as the event's close-up.
+  - Live, the snapshot takes about 2 s and the camera's analysis goes on meanwhile. `replay
+    --main <file> --main-offset <s>` takes the frames from the main recording instead.
+- **Checked** on the Hub's recording of that night (18:49 to 19:49), with `replay --main`:
+  - Before: no event. Now: three American marten events, for two of the three visits (one visit is
+    split in two). The other visit was found in 2 of 6 looks, at 0.81 and 0.38, and makes no event;
+    the marten sits overexposed under the floodlight.
+  - 54 looks in the hour, all during those minutes.
+- **Checked for false alarms** on the busiest night hour of the last two days (Dec 15, 23:07 to
+  midnight, motion most of the time): 297 looks, one weak "animal" (0.42) at the picture's edge,
+  no event, as before.
+- **Cost.** A look is one Hub snapshot, one JPEG decode of 7680×2160 and one or two detector runs:
+  about half a second of one core. The busy hour above needed 297, about 2.5 minutes of one core.
+- **Tool.** `hub-test --at "2026-12-10 19:30:35"` lists the Hub's recordings around that time and
+  downloads the sub- and main-stream files that cover it, for `replay --main`.

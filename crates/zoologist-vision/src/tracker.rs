@@ -26,6 +26,10 @@ const BORDER: f32 = 0.01;
 const BALANCED: f32 = 0.3;
 /// A new track overlapping a remembered parked object by this much is that object again.
 const SAME_OBJECT_IOU: f32 = 0.6;
+/// A detection in a full-resolution picture counts as this many in the analysed stream.
+const SHARP_WEIGHT: u32 = 2;
+/// Full-resolution views kept per track.
+const MAX_SHARP: usize = 3;
 
 /// A good picture of a tracked object, for snapshots and species classification.
 #[derive(Clone, Debug)]
@@ -55,6 +59,9 @@ pub struct Track {
     pub velocity: (f32, f32),
     /// Up to `max_crops` crops, best first, each from a different second of the track.
     pub crops: Vec<BestCrop>,
+    /// Up to [`MAX_SHARP`] views from full-resolution pictures ([`Tracker::update_sharp`]),
+    /// best first. They only help name the animal: the event's pictures come from `crops`.
+    pub sharp: Vec<BestCrop>,
     pub confirmed: bool,
     /// Where the object was first seen, and whether it has moved away from there since.
     origin: BBox,
@@ -88,6 +95,11 @@ impl Track {
         self.crops.first()
     }
 
+    /// Every view for the species classifier: the crops, then the sharp views.
+    pub fn all_crops(&self) -> Vec<BestCrop> {
+        self.crops.iter().chain(&self.sharp).cloned().collect()
+    }
+
     /// Where the object should be at `now`, assuming it keeps moving the same way.
     pub fn predicted(&self, now: DateTime<Utc>) -> BBox {
         let dt = seconds(now - self.last_detected).min(2.0);
@@ -99,6 +111,16 @@ impl Track {
             y2: self.bbox.y2 + dy,
         }
     }
+}
+
+/// An object the detector found in a full-resolution picture of the analysed view.
+#[derive(Clone, Debug)]
+pub struct SharpDetection {
+    /// Where it is, in the analysed stream's coordinates (the picture shows the same view).
+    pub detection: Detection,
+    /// The area of the full-resolution picture it was found in, and its box there.
+    pub frame: Frame,
+    pub bbox: BBox,
 }
 
 /// What happened to tracks during an update.
@@ -169,6 +191,46 @@ impl Tracker {
         frame: &Frame,
         dets: &[Detection],
     ) -> Vec<TrackEvent> {
+        self.add(now, frame, dets, &[], 1)
+    }
+
+    /// Adds objects found in a full-resolution picture of the view, taken about `now`, while
+    /// `frame` is the analysed stream's latest frame. Each counts as [`SHARP_WEIGHT`] detections:
+    /// the detector is much surer of an animal 150 pixels long than of the same animal 30 pixels
+    /// long. The event's pictures come from `frame`; the sharp views help name the animal.
+    pub fn update_sharp(
+        &mut self,
+        now: DateTime<Utc>,
+        frame: &Frame,
+        sharp: &[SharpDetection],
+    ) -> Vec<TrackEvent> {
+        let dets: Vec<Detection> = sharp.iter().map(|s| s.detection.clone()).collect();
+        let views: Vec<BestCrop> = sharp
+            .iter()
+            .map(|s| BestCrop {
+                frame: s.frame.clone(),
+                bbox: s.bbox,
+                score: s.detection.score,
+                quality: s.detection.score
+                    * s.bbox.area().sqrt()
+                    * clarity(&s.frame, &s.bbox)
+                    * SHARP_WEIGHT as f32,
+                sharp: true,
+            })
+            .collect();
+        self.add(now, frame, &dets, &views, SHARP_WEIGHT)
+    }
+
+    /// Matches `dets` to tracks, each counting `weight` times. `views[i]`, if there, is a sharp
+    /// view of `dets[i]`.
+    fn add(
+        &mut self,
+        now: DateTime<Utc>,
+        frame: &Frame,
+        dets: &[Detection],
+        views: &[BestCrop],
+        weight: u32,
+    ) -> Vec<TrackEvent> {
         let mut events = self.expire(now);
 
         // Greedy matching by highest IoU with the predicted position, same label only.
@@ -181,6 +243,10 @@ impl Tracker {
                 }
                 let iou = predicted.iou(&det.bbox).max(track.bbox.iou(&det.bbox));
                 if iou >= self.cfg.iou_match {
+                    pairs.push((iou, ti, di));
+                } else if weight > 1 && overlap(&track.bbox, &det.bbox) > 0.0 {
+                    // Sharp looks come seconds apart: a small animal turns or takes a step,
+                    // and its box only touches where it was.
                     pairs.push((iou, ti, di));
                 }
             }
@@ -195,7 +261,9 @@ impl Tracker {
             track_used[ti] = true;
             det_used[di] = true;
             let (cfg, max_crops) = (&self.cfg, self.max_crops);
-            let event = observe(&mut self.tracks[ti], cfg, max_crops, now, frame, &dets[di]);
+            let track = &mut self.tracks[ti];
+            add_sharp(track, views.get(di));
+            let event = observe(track, cfg, max_crops, now, frame, &dets[di], weight);
             // Keep remembering a parked object while it stays in view.
             if self.tracks[ti].dormant {
                 let track = self.tracks[ti].clone();
@@ -221,6 +289,7 @@ impl Tracker {
                 bbox: det.bbox,
                 velocity: (0.0, 0.0),
                 crops: Vec::new(),
+                sharp: Vec::new(),
                 confirmed: false,
                 origin: det.bbox,
                 moved: false,
@@ -233,7 +302,9 @@ impl Tracker {
                 last_update_sent: None,
             };
             self.next_id += 1;
-            if let Some(event) = observe(&mut track, &self.cfg, self.max_crops, now, frame, det) {
+            add_sharp(&mut track, views.get(di));
+            let (cfg, max_crops) = (&self.cfg, self.max_crops);
+            if let Some(event) = observe(&mut track, cfg, max_crops, now, frame, det, weight) {
                 events.push(event);
             }
             self.tracks.push(track);
@@ -353,7 +424,8 @@ fn has_moved(origin: &BBox, now: &BBox, min_movement: f32) -> bool {
         && left.abs().min(right.abs()) >= BALANCED * left.abs().max(right.abs())
 }
 
-/// Applies a matched detection to a track and returns the event it causes, if any.
+/// Applies a matched detection, counting `weight` times, to a track and returns the event it
+/// causes, if any.
 fn observe(
     track: &mut Track,
     cfg: &TrackingConfig,
@@ -361,6 +433,7 @@ fn observe(
     now: DateTime<Utc>,
     frame: &Frame,
     det: &Detection,
+    weight: u32,
 ) -> Option<TrackEvent> {
     if track.hits > 0 {
         let dt = seconds(now - track.last_detected);
@@ -401,10 +474,13 @@ fn observe(
     }
     track.bbox = det.bbox;
     track.last_detected = now;
-    track.hits += 1;
-    track.scores.push(det.score);
+    track.hits += weight;
+    for _ in 0..weight {
+        track.scores.push(det.score);
+    }
     if track.scores.len() > MAX_SCORES {
-        track.scores.remove(0);
+        let extra = track.scores.len() - MAX_SCORES;
+        track.scores.drain(..extra);
     }
     let crop_improved = add_crop(track, max_crops, frame, det);
 
@@ -459,6 +535,21 @@ fn observe(
         return Some(TrackEvent::Updated(track.clone()));
     }
     None
+}
+
+/// The area two boxes share.
+fn overlap(a: &BBox, b: &BBox) -> f32 {
+    let ix = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0);
+    let iy = (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
+    ix * iy
+}
+
+/// Keeps a sharp view of the track's object, if it is among its best.
+fn add_sharp(track: &mut Track, view: Option<&BestCrop>) {
+    let Some(view) = view else { return };
+    track.sharp.push(view.clone());
+    track.sharp.sort_by(|a, b| b.quality.total_cmp(&a.quality));
+    track.sharp.truncate(MAX_SHARP);
 }
 
 /// Offers the detection as a crop. Returns `true` if it became the best crop.
@@ -1069,5 +1160,51 @@ mod tests {
         assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
         assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
         assert_eq!(median(&[]), 0.0);
+    }
+
+    /// A marten the analysed stream cannot make out: two looks at full resolution, 3 s apart,
+    /// make it an event. The event's picture comes from the analysed stream; the sharp views
+    /// go with the crops to name it.
+    #[test]
+    fn two_sharp_looks_make_an_event_of_an_animal_the_stream_cannot_make_out() {
+        let mut tracker = tracker();
+        let look = |x: f32, score: f32| SharpDetection {
+            detection: det(Label::Animal, x, 0.8, 0.03, score),
+            frame: frame(0),
+            bbox: BBox::new(0.4, 0.4, 0.6, 0.6),
+        };
+        let first = tracker.update_sharp(t(0), &frame(0), &[look(0.72, 0.83)]);
+        assert!(first.is_empty(), "one look is not enough: {first:?}");
+        // Frames in between find nothing.
+        for ms in (200..3000).step_by(200) {
+            assert!(tracker.update(t(ms), &frame(ms), &[]).is_empty());
+        }
+        let second = tracker.update_sharp(t(3000), &frame(3000), &[look(0.725, 0.75)]);
+        let [TrackEvent::Confirmed(track)] = second.as_slice() else {
+            panic!("{second:?}");
+        };
+        assert_eq!(track.hits, 4);
+        assert!(track.crops.iter().all(|c| !c.sharp && c.frame.width == 2));
+        assert_eq!(track.sharp.len(), 2);
+        assert!(track.sharp.iter().all(|c| c.sharp));
+        assert_eq!(track.all_crops().len(), track.crops.len() + 2);
+
+        // A single look and a weak detection in the stream: still a median of the sure look.
+        let mut tracker = tracker_with_one_weak_hit();
+        let events = tracker.update_sharp(t(400), &frame(400), &[look(0.72, 0.8)]);
+        assert!(
+            matches!(events.as_slice(), [TrackEvent::Confirmed(t)] if (t.median_score() - 0.8).abs() < 1e-6),
+            "{events:?}"
+        );
+    }
+
+    fn tracker_with_one_weak_hit() -> Tracker {
+        let mut tracker = tracker();
+        tracker.update(
+            t(200),
+            &frame(200),
+            &[det(Label::Animal, 0.72, 0.8, 0.03, 0.36)],
+        );
+        tracker
     }
 }

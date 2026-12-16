@@ -54,6 +54,83 @@ fn show(file: &HubFile, tz: chrono_tz::Tz) -> String {
 /// Recordings that ended less than this long ago may still be written by the Hub.
 const SETTLE: chrono::Duration = chrono::Duration::seconds(60);
 
+/// Lists every recording within 10 minutes of the station-local time `at` and downloads the
+/// files that cover it (sub and main stream), for a close look at something the importer missed.
+pub fn fetch_at(
+    config: &Config,
+    hub_id: &str,
+    out: &Path,
+    only_channel: Option<u8>,
+    at: &str,
+) -> Result<()> {
+    let hub = config
+        .reolink_hubs
+        .iter()
+        .find(|h| h.id == hub_id)
+        .with_context(|| format!("no [[reolink_hubs]] with id {hub_id:?} in the config"))?;
+    let tz = config.station.timezone;
+    let local = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S")
+        .with_context(|| format!("{at:?} is not \"YYYY-MM-DD HH:MM:SS\""))?;
+    let at = tz
+        .from_local_datetime(&local)
+        .earliest()
+        .context("no such local time")?
+        .with_timezone(&Utc);
+    let margin = chrono::Duration::minutes(10);
+    std::fs::create_dir_all(out)?;
+    let mut client = HubClient::new(&hub.url, &hub.user, &hub.password);
+    let channels = client.channels().context("GetChannelstatus failed")?;
+    let wanted = channels
+        .iter()
+        .filter(|c| c.online && only_channel.is_none_or(|ch| ch == c.channel));
+    for (c, stream) in wanted.flat_map(|c| [(c, "sub"), (c, "main")]) {
+        let files = match client.search(c.channel, stream, at - margin, at + margin, tz) {
+            Ok(files) => files,
+            Err(e) => {
+                println!("channel {} ({}): search failed: {e}", c.channel, c.name);
+                continue;
+            }
+        };
+        if files.is_empty() {
+            continue;
+        }
+        println!("channel {} ({}) {stream}:", c.channel, c.name);
+        for f in &files {
+            let covers = f.start <= at && at <= f.end;
+            println!(
+                "  {}{}",
+                show(f, tz),
+                if covers { "  ← covers it" } else { "" }
+            );
+            if !covers {
+                continue;
+            }
+            let dest = out.join(format!(
+                "ch{}-{}-{stream}.mp4",
+                c.channel,
+                f.start.with_timezone(&tz).format("%Y%m%d-%H%M%S")
+            ));
+            if dest.exists() {
+                println!("    already downloaded: {}", dest.display());
+                continue;
+            }
+            let started = std::time::Instant::now();
+            match client.download(f, &dest) {
+                Ok(bytes) => println!(
+                    "    {:.1} MB in {:.1} s → {}\n    {}",
+                    bytes as f64 / 1_048_576.0,
+                    started.elapsed().as_secs_f64(),
+                    dest.display(),
+                    describe(&dest)
+                ),
+                Err(e) => println!("    download failed: {e}"),
+            }
+        }
+    }
+    client.logout();
+    Ok(())
+}
+
 pub fn hub_test(
     config: &Config,
     hub_id: &str,

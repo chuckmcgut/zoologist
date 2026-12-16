@@ -169,7 +169,7 @@ impl EventManager {
                             ended_at: now,
                             top_score: track.top_score(),
                             median_score: track.median_score(),
-                            crops: track.crops.clone(),
+                            crops: track.all_crops(),
                             moved: track.travelled,
                         });
                         out.push(EventUpdate::Started {
@@ -197,7 +197,7 @@ impl EventManager {
                             ended_at: track.last_detected,
                             top_score: track.top_score(),
                             median_score: track.median_score(),
-                            crops: track.crops.clone(),
+                            crops: track.all_crops(),
                             moved: track.travelled,
                         });
                     }

@@ -39,6 +39,8 @@ use crate::analysis::{AnalysisOptions, spawn_analysis};
 use crate::app::{AppState, CameraRuntime};
 use crate::hub_import::{HubRuntime, Importer};
 use crate::live::{split, tee};
+use crate::sharp_look::SharpLook;
+use crate::snapshots::{Snapshotter, snapshot_channel};
 use crate::tools::decoder_choice;
 use crate::writer::{HubClips, RecorderDone, run_writer};
 
@@ -206,6 +208,8 @@ impl Pipeline {
         let mut background = Vec::new();
         let mut cameras = Vec::new();
         let mut recorders = RecorderDone::new();
+        // One Hub login for every snapshot: sharp looks here, sharp views in the writer.
+        let snapshotter = Snapshotter::default();
 
         for camera in config.enabled_cameras() {
             if camera.kind == CameraKind::HubClips {
@@ -289,6 +293,7 @@ impl Pipeline {
                 runtime.latest.clone(),
                 runtime.analysis.clone(),
                 AnalysisOptions::default(),
+                sharp_look(&config, camera, &snapshotter),
             )?);
             background.push(spawn_latest_writer(
                 runtime.latest.clone(),
@@ -390,6 +395,7 @@ impl Pipeline {
             updates_rx,
             recorders,
             hub_clips.clone(),
+            snapshotter,
         ));
         background.push(tokio::spawn(log_stats(app.clone(), cancel.clone())));
         let mut hub_threads = Vec::new();
@@ -502,6 +508,20 @@ impl Pipeline {
     }
 }
 
+/// Full-resolution pictures of a live camera behind a Hub, for sharp looks at small motion.
+fn sharp_look(
+    config: &Arc<Config>,
+    camera: &zoologist_core::config::CameraConfig,
+    snapshotter: &Snapshotter,
+) -> Option<SharpLook> {
+    snapshot_channel(camera)?;
+    let (config, camera, snapshotter) = (config.clone(), camera.clone(), snapshotter.clone());
+    Some(SharpLook {
+        fetch: Arc::new(move |_| snapshotter.jpeg_blocking(&config, &camera)),
+        wait: false,
+    })
+}
+
 /// Logs per-camera counters every [`STATS_INTERVAL`].
 async fn log_stats(app: AppState, cancel: CancellationToken) {
     loop {
@@ -526,6 +546,7 @@ async fn log_stats(app: AppState, cancel: CancellationToken) {
                 decode_ms = decode.mean_decode_ms,
                 analysed = analysis.analysed_frames,
                 motion = analysis.motion_frames,
+                sharp_looks = analysis.sharp_looks,
                 detect_dropped = analysis.detect_dropped,
                 "camera stats"
             );

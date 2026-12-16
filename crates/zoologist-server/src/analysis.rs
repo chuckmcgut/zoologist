@@ -14,6 +14,7 @@ use zoologist_vision::regions::{add_tiles, select_regions, tile_regions};
 use zoologist_vision::tracker::Tracker;
 
 use crate::app::AnalysisStats;
+use crate::sharp_look::{Looker, SharpLook};
 
 /// An event update and the camera it belongs to.
 pub type CameraUpdate = (String, EventUpdate);
@@ -35,9 +36,17 @@ pub struct AnalysisOptions {
 const IDLE_AFTER_RUNS: u32 = 15;
 /// This long without motion and the count starts again.
 const IDLE_FORGET: chrono::Duration = chrono::Duration::seconds(10);
+/// Motion must have gone on this long before a sharp look (`inference.sharp_look_seconds`).
+const LOOK_AFTER: chrono::Duration = chrono::Duration::milliseconds(500);
+/// A gap in the motion this long, and it starts again.
+const MOTION_GAP: chrono::Duration = chrono::Duration::seconds(1);
+/// No sharp look for this long after the detector found something it is sure of.
+const SURE_FOR: chrono::Duration = chrono::Duration::seconds(1);
 
 /// Starts the analysis thread of `camera`. It ends when `frames` closes, after ending every
-/// open event.
+/// open event. `sharp`: where full-resolution pictures of the view come from, for a second
+/// look at small motion (`inference.sharp_look_seconds`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_analysis(
     camera: CameraConfig,
     config: Arc<Config>,
@@ -47,6 +56,7 @@ pub fn spawn_analysis(
     latest: LatestFrame,
     stats: Arc<RwLock<AnalysisStats>>,
     options: AnalysisOptions,
+    sharp: Option<SharpLook>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(format!("analyse-{}", camera.id))
@@ -71,6 +81,32 @@ pub fn spawn_analysis(
             let mut events = EventManager::new(camera.id.clone(), &camera.labels, &config.motion)
                 .with_max_event_length(Some(max_event));
             let wants_objects = camera.labels.iter().any(|l| *l != Label::Motion);
+            let look_every = chrono::Duration::milliseconds(
+                (config.inference.sharp_look_seconds * 1000.0) as i64,
+            );
+            let mut looker = match (sharp, &detector) {
+                (Some(look), Some(pool))
+                    if camera.labels.contains(&Label::Animal)
+                        && look_every > chrono::Duration::zero() =>
+                {
+                    Looker::start(
+                        &camera.id,
+                        look,
+                        pool.clone(),
+                        model_size,
+                        options.background,
+                    )
+                    .map_err(|e| tracing::warn!(camera = %camera.id, "no sharp looks: {e}"))
+                    .ok()
+                }
+                _ => None,
+            };
+            let sure_score = config.tracking_for(&camera).min_event_score;
+            let mut last_look: Option<chrono::DateTime<chrono::Utc>> = None;
+            // While looks find an animal, look twice as often.
+            let mut next_look = look_every;
+            let mut last_sure: Option<chrono::DateTime<chrono::Utc>> = None;
+            let mut motion_since: Option<chrono::DateTime<chrono::Utc>> = None;
             let send = |ups: Vec<EventUpdate>| {
                 ups.into_iter()
                     .all(|u| updates.blocking_send((camera.id.clone(), u)).is_ok())
@@ -123,6 +159,9 @@ pub fn spawn_analysis(
                     }
                 };
                 if !boxes.is_empty() {
+                    if last_motion.is_none_or(|t| now - t > MOTION_GAP) {
+                        motion_since = Some(now);
+                    }
                     last_motion = Some(now);
                 } else if last_motion.is_none_or(|t| now - t > IDLE_FORGET) {
                     fruitless = 0;
@@ -157,6 +196,9 @@ pub fn spawn_analysis(
                                 } else {
                                     fruitless = 0;
                                 }
+                                if result.detections.iter().any(|d| d.score >= sure_score) {
+                                    last_sure = Some(now);
+                                }
                                 tracker.update(now, &frame, &result.detections)
                             }
                             _ => {
@@ -167,6 +209,31 @@ pub fn spawn_analysis(
                     }
                     _ => tracker.tick(now),
                 };
+                let mut track_events = track_events;
+                let mut looked = false;
+                if let Some(looker) = looker.as_mut() {
+                    // Motion going on, nothing sure found: look at it at full resolution.
+                    if !boxes.is_empty()
+                        && motion_since.is_some_and(|t| now - t >= LOOK_AFTER)
+                        && last_look.is_none_or(|t| now - t >= next_look)
+                        && last_sure.is_none_or(|t| now - t > SURE_FOR)
+                        && looker.ask(now, &boxes, animals(&tracker), frame.width)
+                    {
+                        last_look = Some(now);
+                        looked = true;
+                    }
+                    if let Some(found) = looker.answer() {
+                        next_look = if found.is_empty() {
+                            look_every
+                        } else {
+                            look_every / 2
+                        };
+                        if !found.is_empty() {
+                            fruitless = 0;
+                            track_events.extend(tracker.update_sharp(now, &frame, &found));
+                        }
+                    }
+                }
                 {
                     let mut s = stats.write().unwrap_or_else(|e| e.into_inner());
                     s.analysed_frames += 1;
@@ -175,6 +242,7 @@ pub fn spawn_analysis(
                     s.last_frame_at = Some(now);
                     s.detect_jobs += u64::from(detecting);
                     s.detect_dropped += u64::from(dropped);
+                    s.sharp_looks += u64::from(looked);
                     fps_window.1 += 1;
                     let elapsed = fps_window.0.elapsed().as_secs_f32();
                     if elapsed >= 5.0 {
@@ -198,9 +266,20 @@ pub fn spawn_analysis(
         })
 }
 
+/// Where the animals being followed were last seen.
+fn animals(tracker: &Tracker) -> Vec<zoologist_core::BBox> {
+    tracker
+        .tracks()
+        .iter()
+        .filter(|t| t.label == Label::Animal && !t.dormant)
+        .map(|t| t.bbox)
+        .collect()
+}
+
 /// Runs a recorded clip through the same decoder and analysis as a live camera, with frames
 /// timed from `start`. Returns every event update (in order) and the first decoded frame. Used
 /// by the Hub importer and by `zoologist replay`.
+#[allow(clippy::too_many_arguments)]
 pub fn analyse_recording(
     config: &Arc<Config>,
     camera: &CameraConfig,
@@ -209,6 +288,7 @@ pub fn analyse_recording(
     samples: Vec<zoologist_video::mp4w::Sample>,
     start: chrono::DateTime<chrono::Utc>,
     options: AnalysisOptions,
+    sharp: Option<SharpLook>,
 ) -> std::io::Result<(Vec<EventUpdate>, Option<Frame>)> {
     use zoologist_video::decode::DecodeWorker;
     use zoologist_video::stream::{AccessUnit, StreamItem};
@@ -224,6 +304,7 @@ pub fn analyse_recording(
         Arc::default(),
         Arc::default(),
         options,
+        sharp,
     )?;
     // Decode on a helper thread while this one collects event updates, so neither side can
     // block the other.
@@ -306,6 +387,7 @@ mod tests {
             Arc::default(),
             stats.clone(),
             AnalysisOptions::default(),
+            None,
         )
         .unwrap();
         let drain = std::thread::spawn(move || while updates_rx.blocking_recv().is_some() {});

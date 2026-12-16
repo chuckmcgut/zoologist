@@ -197,12 +197,13 @@ pub async fn run_writer(
     mut updates: mpsc::Receiver<CameraUpdate>,
     recorders: RecorderDone,
     hub_clips: HubClips,
+    snapshotter: Snapshotter,
 ) {
     let mut open: HashMap<EventKey, Open> = HashMap::new();
     let mut jobs = JoinSet::new();
     let shared = Shared {
         clip_slots: Arc::new(Semaphore::new(CLIP_JOBS)),
-        snapshotter: Snapshotter::default(),
+        snapshotter,
         recorders,
         hub_clips,
     };

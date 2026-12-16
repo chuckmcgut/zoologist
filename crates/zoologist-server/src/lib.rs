@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod prune;
 pub mod reclassify;
 pub mod replay;
+pub mod sharp_look;
 pub mod snapshots;
 pub mod tools;
 pub mod writer;

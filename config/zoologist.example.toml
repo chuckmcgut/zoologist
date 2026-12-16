@@ -27,6 +27,9 @@ max_regions_per_frame = 2
 keepalive_seconds = 2
 idle_motion_seconds = 1    # wind or rain: motion all the time and nothing found. The detector then
                            # looks once in this many seconds until it finds something. 0 = every frame
+sharp_look_seconds = 3     # live cameras behind a Reolink Home Hub: while motion goes on and nothing
+                           # sure is found, check a full-resolution snapshot of it this often for a
+                           # small animal. 0 = off
 
 # The same detector at 640: for `detector = "md-sorrel-640"` on a Reolink Hub (see there).
 # [models.md-sorrel-640]

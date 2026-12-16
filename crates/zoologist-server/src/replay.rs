@@ -113,15 +113,17 @@ impl ClipAnalyser {
         Ok(detector)
     }
 
-    /// Analyses one clip of `camera`. `main`: the same recording's main stream, for sharp views
-    /// of animals (prints what they changed). `marked_spot`: whether a still person or animal
+    /// Analyses one clip of `camera`. `main`: the same recording's main stream and where the
+    /// clip starts in it (seconds), for sharp looks at small motion on a live camera
+    /// (`inference.sharp_look_seconds`) and for sharp views of animals (prints what they
+    /// changed). `marked_spot`: whether a still person or animal
     /// with this box stands where someone marked "nothing there" (`species.learn_from_marks`).
     /// Several clips can be analysed at once from different threads.
     pub fn analyse(
         &self,
         camera: &CameraConfig,
         clip: &Path,
-        main: Option<&Path>,
+        main: Option<(&Path, f64)>,
         marked_spot: &(dyn Fn(&BBox) -> bool + Sync),
     ) -> Result<ClipResult> {
         let config = self.config.clone();
@@ -145,8 +147,23 @@ impl ClipAnalyser {
                 .then(|| start + chrono::Duration::seconds(crate::hub_import::TILE_SECONDS)),
             model_size: config.models.get(detector_key).map(|m| m.input_size),
         };
-        let (updates, _) =
-            analyse_recording(&config, camera, &detector, info, samples, start, options)?;
+        // A live camera's sharp looks: the main recording's frame at the same moment.
+        let sharp = main
+            .filter(|_| camera.kind == CameraKind::Stream)
+            .map(|(path, offset)| {
+                let (ffmpeg, path) = (config.video.ffmpeg_path.clone(), path.to_path_buf());
+                crate::sharp_look::SharpLook {
+                    fetch: Arc::new(move |at| {
+                        let clip_s = (at - start).num_milliseconds() as f64 / 1000.0;
+                        tracing::debug!(clip_s, "sharp look from the main recording");
+                        crate::snapshots::ffmpeg_frame(&ffmpeg, &path, clip_s + offset)
+                    }),
+                    wait: true,
+                }
+            });
+        let (updates, _) = analyse_recording(
+            &config, camera, &detector, info, samples, start, options, sharp,
+        )?;
         let updates = if hub_clip {
             crate::hub_import::merge_recording_events(updates, config.species.max_crops_per_event)
         } else {
@@ -233,6 +250,7 @@ impl ClipAnalyser {
                     let mut crops = crops;
                     if let (Some(main), true) = (main, f.label == Label::Animal) {
                         let extra = sharp_views(&config, &detector, main, &crops, start);
+                        let sharp_looks = crops.iter().filter(|c| c.sharp).count();
                         let sub_only = crate::reclassify::classify(
                             species,
                             crops.clone(),
@@ -240,7 +258,7 @@ impl ClipAnalyser {
                             Check::Animal,
                         );
                         println!(
-                            "  sub stream only: {sub_only:?}\n  sharp views found: {}",
+                            "  sub stream only: {sub_only:?}\n  sharp views found: {} (and {sharp_looks} from sharp looks)",
                             extra.len()
                         );
                         crops.extend(extra);
@@ -276,13 +294,13 @@ impl ClipAnalyser {
 fn sharp_views(
     config: &Config,
     detector: &DetectorHandle,
-    main: &Path,
+    (main, main_offset): (&Path, f64),
     crops: &[zoologist_vision::tracker::BestCrop],
     t0: chrono::DateTime<Utc>,
 ) -> Vec<zoologist_vision::tracker::BestCrop> {
     let mut extra = Vec::new();
-    for crop in crops {
-        let offset = (crop.frame.captured_at - t0).num_milliseconds() as f64 / 1000.0;
+    for crop in crops.iter().filter(|c| !c.sharp) {
+        let offset = (crop.frame.captured_at - t0).num_milliseconds() as f64 / 1000.0 + main_offset;
         let located = crate::snapshots::ffmpeg_frame(&config.video.ffmpeg_path, main, offset)
             .and_then(|jpeg| {
                 crate::snapshots::snap_from_jpeg(&jpeg, crop.bbox, "replay", crop.frame.captured_at)
@@ -308,6 +326,7 @@ pub fn replay(
     min_movement: Option<f32>,
     with_species: bool,
     main: Option<PathBuf>,
+    main_offset: f64,
 ) -> Result<()> {
     if let Some(m) = min_movement {
         config.tracking.min_movement = m;
@@ -335,7 +354,12 @@ pub fn replay(
             |n| n.to_string_lossy().into_owned(),
         );
         // Replay knows no marks: every spot is new.
-        let found = match analyser.analyse(&camera, clip, main.as_deref(), &|_| false)? {
+        let found = match analyser.analyse(
+            &camera,
+            clip,
+            main.as_deref().map(|m| (m, main_offset)),
+            &|_| false,
+        )? {
             ClipResult::Events(found) => found,
             ClipResult::Skipped(why) => {
                 println!("{name}: {why}");

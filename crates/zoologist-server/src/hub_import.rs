@@ -438,6 +438,7 @@ impl Importer {
             samples,
             file.start,
             options,
+            None,
         )?;
         let mut updates = merge_recording_events(updates, self.config.species.max_crops_per_event);
         self.sharpen(client, cam, file, &mut updates);

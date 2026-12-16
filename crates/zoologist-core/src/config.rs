@@ -124,6 +124,11 @@ pub struct InferenceConfig {
     /// rain, snow), a live camera's frames go to the detector only this often, in seconds. The
     /// first thing it finds brings back every frame. 0 turns this off.
     pub idle_motion_seconds: f32,
+    /// Live cameras behind a Reolink Home Hub: while motion goes on and the detector finds
+    /// nothing it is sure of, the area of the motion in a full-resolution snapshot is checked
+    /// for an animal this often, in seconds. A small animal at night can be too few pixels in
+    /// the sub stream for the detector. 0 turns this off.
+    pub sharp_look_seconds: f32,
 }
 
 impl Default for InferenceConfig {
@@ -135,6 +140,7 @@ impl Default for InferenceConfig {
             max_regions_per_frame: 2,
             keepalive_seconds: 2.0,
             idle_motion_seconds: 1.0,
+            sharp_look_seconds: 3.0,
         }
     }
 }

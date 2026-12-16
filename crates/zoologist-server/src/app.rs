@@ -48,6 +48,8 @@ pub struct AnalysisStats {
     pub motion_fraction: f32,
     /// Frames analysed per second, measured over a few seconds.
     pub analysed_fps: f32,
+    /// Full-resolution pictures checked (`inference.sharp_look_seconds`).
+    pub sharp_looks: u64,
 }
 
 /// Disk space used by recordings and clips, refreshed in the background (walking the

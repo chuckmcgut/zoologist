@@ -102,6 +102,10 @@ pub enum Command {
     HubTest {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
+        /// Instead: list every recording within 10 minutes of this station-local time
+        /// ("2026-12-10 19:30:35") and download the files that cover it (sub and main stream).
+        #[arg(long)]
+        at: Option<String>,
         #[arg(long)]
         hub: String,
         #[arg(long, default_value = "tools/fixtures/owner/hub")]
@@ -141,10 +145,16 @@ pub enum Command {
         /// Also name the animals, and apply `species.still_unnamed_as_motion`.
         #[arg(long)]
         species: bool,
-        /// With --species and one clip: the same recording's main stream (any codec ffmpeg
-        /// reads), to name animals from its sharper frames too, as the Hub importer does.
+        /// One clip: the same recording's main stream (any codec ffmpeg reads). A live camera
+        /// behind a Hub takes its sharp looks at small motion from it, as from Hub snapshots;
+        /// with --species, animals are also named from its sharper frames, as the Hub importer
+        /// does.
         #[arg(long)]
         main: Option<PathBuf>,
+        /// Where the clip starts in the --main recording, in seconds (negative when the main
+        /// recording starts later).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        main_offset: f64,
         clips: Vec<PathBuf>,
     },
     /// Copy the events marked as wrong (and a sample of unmarked ones) from a running Zoologist

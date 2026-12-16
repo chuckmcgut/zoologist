@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::oneshot;
-use zoologist_core::config::{CameraConfig, CameraKind};
+use zoologist_core::config::{CameraConfig, CameraKind, Config};
 use zoologist_core::yuv::{PixelRect, rgb_to_i420};
 use zoologist_core::{BBox, Frame, Label};
 use zoologist_video::reolink_hub::HubClient;
@@ -66,12 +66,12 @@ pub fn snapshot_channel(camera: &CameraConfig) -> Option<(String, u8)> {
 }
 
 impl Snapshotter {
-    fn client(&self, app: &AppState, hub_id: &str) -> Option<Arc<Mutex<HubClient>>> {
+    fn client(&self, config: &Config, hub_id: &str) -> Option<Arc<Mutex<HubClient>>> {
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = clients.get(hub_id) {
             return Some(c.clone());
         }
-        let hub = app.config.reolink_hubs.iter().find(|h| h.id == hub_id)?;
+        let hub = config.reolink_hubs.iter().find(|h| h.id == hub_id)?;
         let client = Arc::new(Mutex::new(HubClient::new(
             &hub.url,
             &hub.user,
@@ -85,7 +85,7 @@ impl Snapshotter {
     /// sub stream). `None` when the camera cannot give one or the Hub does not answer.
     pub async fn take(&self, app: &AppState, camera: &CameraConfig, bbox: BBox) -> Option<Snap> {
         let (hub_id, channel) = snapshot_channel(camera)?;
-        let client = self.client(app, &hub_id)?;
+        let client = self.client(&app.config, &hub_id)?;
         let camera_id = camera.id.clone();
         let started = Instant::now();
         let result = tokio::task::spawn_blocking(move || {
@@ -120,18 +120,77 @@ impl Snapshotter {
     }
 }
 
-/// Decodes the snapshot and keeps only the area around `bbox`, as an I420 frame.
-fn cut_out(jpeg: &[u8], bbox: BBox, camera_id: &str, at: DateTime<Utc>) -> Result<Snap, String> {
-    let image = image::load_from_memory(jpeg)
+impl Snapshotter {
+    /// A full-resolution JPEG of `camera` now, waiting for it (about 2 s). `None` when the camera
+    /// cannot give one or the Hub does not answer.
+    pub fn jpeg_blocking(&self, config: &Config, camera: &CameraConfig) -> Option<Vec<u8>> {
+        let (hub_id, channel) = snapshot_channel(camera)?;
+        let client = self.client(config, &hub_id)?;
+        let jpeg = client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snap(channel, true);
+        match jpeg {
+            Ok(jpeg) => Some(jpeg),
+            Err(e) => {
+                tracing::warn!(camera = %camera.id, "no snapshot: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// Decodes a snapshot.
+pub fn decode(jpeg: &[u8]) -> Result<image::RgbImage, String> {
+    Ok(image::load_from_memory(jpeg)
         .map_err(|e| format!("cannot decode the snapshot: {e}"))?
-        .into_rgb8();
+        .into_rgb8())
+}
+
+/// A part of a picture as an I420 frame.
+pub struct Area {
+    pub frame: Frame,
+    /// Where the part is in the picture, normalised.
+    pub at: BBox,
+}
+
+impl Area {
+    /// `bbox`, normalised to the whole picture, relative to this part.
+    pub fn inside(&self, bbox: &BBox) -> BBox {
+        let a = &self.at;
+        BBox::new(
+            (bbox.x1 - a.x1) / a.width(),
+            (bbox.y1 - a.y1) / a.height(),
+            (bbox.x2 - a.x1) / a.width(),
+            (bbox.y2 - a.y1) / a.height(),
+        )
+    }
+
+    /// `bbox`, normalised to this part, relative to the whole picture.
+    pub fn outside(&self, bbox: &BBox) -> BBox {
+        let a = &self.at;
+        BBox::new(
+            a.x1 + bbox.x1 * a.width(),
+            a.y1 + bbox.y1 * a.height(),
+            a.x1 + bbox.x2 * a.width(),
+            a.y1 + bbox.y2 * a.height(),
+        )
+    }
+}
+
+/// Cuts `area` (normalised) out of `image`.
+pub fn cut(
+    image: &image::RgbImage,
+    area: BBox,
+    camera_id: &str,
+    at: DateTime<Utc>,
+) -> Result<Area, String> {
     let (w, h) = image.dimensions();
-    let area = bbox.expand(AREA).clamp();
-    let (x, y, aw, ah) = area.to_pixels(w, h);
+    let (x, y, aw, ah) = area.clamp().to_pixels(w, h);
     // I420 needs even sizes.
     let (aw, ah) = (aw & !1, ah & !1);
     if aw < 32 || ah < 32 {
-        return Err("the animal's area is too small".into());
+        return Err("the area is too small".into());
     }
     let mut rgb = Vec::with_capacity((aw * ah * 3) as usize);
     for row in y..y + ah {
@@ -139,17 +198,7 @@ fn cut_out(jpeg: &[u8], bbox: BBox, camera_id: &str, at: DateTime<Utc>) -> Resul
         rgb.extend_from_slice(&image.as_raw()[start..start + (aw * 3) as usize]);
     }
     let i420 = rgb_to_i420(&rgb, aw, ah).map_err(|e| e.to_string())?;
-    // The expected box, relative to the cut-out area.
-    let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-    let (fw, fh) = (aw as f32 / w as f32, ah as f32 / h as f32);
-    let expected = BBox::new(
-        (bbox.x1 - fx) / fw,
-        (bbox.y1 - fy) / fh,
-        (bbox.x2 - fx) / fw,
-        (bbox.y2 - fy) / fh,
-    )
-    .clamp();
-    Ok(Snap {
+    Ok(Area {
         frame: Frame {
             camera_id: camera_id.into(),
             seq: 0,
@@ -158,6 +207,23 @@ fn cut_out(jpeg: &[u8], bbox: BBox, camera_id: &str, at: DateTime<Utc>) -> Resul
             height: ah,
             i420: Arc::new(i420),
         },
+        at: BBox::new(
+            x as f32 / w as f32,
+            y as f32 / h as f32,
+            (x + aw) as f32 / w as f32,
+            (y + ah) as f32 / h as f32,
+        ),
+    })
+}
+
+/// Decodes the snapshot and keeps only the area around `bbox`, as an I420 frame.
+fn cut_out(jpeg: &[u8], bbox: BBox, camera_id: &str, at: DateTime<Utc>) -> Result<Snap, String> {
+    let image = decode(jpeg)?;
+    let area = cut(&image, bbox.expand(AREA), camera_id, at)
+        .map_err(|_| "the animal's area is too small".to_string())?;
+    let expected = area.inside(&bbox).clamp();
+    Ok(Snap {
+        frame: area.frame,
         expected,
     })
 }
