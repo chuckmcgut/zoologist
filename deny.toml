@@ -9,6 +9,13 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono and chrono-tz are unmaintained (no fix exists; the advice is jiff or time). Not a
+    # vulnerability, and Zoologist's times all go through chrono. Move when a real problem is
+    # reported against it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability" },
+]
 
 [licenses]
 version = 2
