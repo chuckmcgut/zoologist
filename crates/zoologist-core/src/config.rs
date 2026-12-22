@@ -127,7 +127,8 @@ pub struct InferenceConfig {
     /// Live cameras behind a Reolink Home Hub: while motion goes on and the detector finds
     /// nothing it is sure of, the area of the motion in a full-resolution snapshot is checked
     /// for an animal this often, in seconds. A small animal at night can be too few pixels in
-    /// the sub stream for the detector. 0 turns this off.
+    /// the sub stream for the detector. A battery camera's recording in which nothing was found
+    /// is checked the same way in its main stream, at least once a second. 0 turns both off.
     pub sharp_look_seconds: f32,
 }
 
@@ -491,6 +492,20 @@ pub struct CameraConfig {
     /// waking the detector.
     #[serde(default)]
     pub warm_motion_only: bool,
+    /// Replaces `motion.contour_area` for this camera. A thermal camera with
+    /// `warm_motion_only` has so little false motion that a much smaller spot can count.
+    #[serde(default)]
+    pub motion_contour_area: Option<f32>,
+    /// `kind = "stream"` only: the id of another live camera that shows the same place, such as
+    /// the thermal side of a hybrid camera. Set it on one of the two; it works both ways. What
+    /// one sees (warm motion on a `warm_motion_only` camera, animals on any other) points the
+    /// other's detector there and keeps an animal's event open.
+    #[serde(default)]
+    pub same_view_as: Option<String>,
+    /// Where the other camera's picture lies in this one, `[x1, y1, x2, y2]` in normalised
+    /// coordinates. Default: both show exactly the same.
+    #[serde(default)]
+    pub same_view_area: Option<[f32; 4]>,
 }
 
 fn yes() -> bool {
@@ -513,6 +528,15 @@ impl Config {
             tracking.require_movement = labels.clone();
         }
         tracking
+    }
+
+    /// The motion settings of `camera`: `[motion]` with the camera's own settings applied.
+    pub fn motion_for(&self, camera: &CameraConfig) -> MotionConfig {
+        let mut motion = self.motion.clone();
+        if let Some(area) = camera.motion_contour_area {
+            motion.contour_area = area;
+        }
+        motion
     }
 
     /// Reads, parses and validates the configuration file.
@@ -758,8 +782,43 @@ impl Config {
 
         // Cameras.
         let mut camera_ids = HashSet::new();
+        let mut linked = HashSet::new();
         for cam in &self.cameras {
             let id = &cam.id;
+            if let Some(area) = cam.motion_contour_area {
+                check_unit(
+                    &mut err,
+                    &format!("camera {id:?}: motion_contour_area"),
+                    area,
+                );
+            }
+            if let Some(other) = &cam.same_view_as {
+                let is_live = |c: &&CameraConfig| c.kind == CameraKind::Stream;
+                if other == id
+                    || cam.kind != CameraKind::Stream
+                    || !self.cameras.iter().filter(is_live).any(|c| &c.id == other)
+                {
+                    err(format!(
+                        "camera {id:?}: same_view_as = {other:?} must name another camera, both \
+                         with kind = \"stream\""
+                    ));
+                }
+                if !linked.insert(id.as_str()) || !linked.insert(other.as_str()) {
+                    err(format!(
+                        "camera {id:?}: same_view_as links two cameras; set it on one of them, \
+                         and each camera can only be in one link"
+                    ));
+                }
+            }
+            if let Some([x1, y1, x2, y2]) = cam.same_view_area {
+                let inside = [x1, y1, x2, y2].iter().all(|v| (-2.0..=3.0).contains(v));
+                if cam.same_view_as.is_none() || !inside || x2 - x1 < 0.1 || y2 - y1 < 0.1 {
+                    err(format!(
+                        "camera {id:?}: same_view_area must be [x1, y1, x2, y2] with x1 < x2 and \
+                         y1 < y2, next to same_view_as"
+                    ));
+                }
+            }
             if !is_valid_id(id) {
                 err(format!("camera id {id:?} must match ^[a-z0-9_-]+$"));
             }
@@ -1016,6 +1075,44 @@ mod tests {
         assert!(own.require_movement.is_empty());
         assert_eq!(own.min_movement, config.tracking.min_movement);
         assert_eq!(problems(&config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_camera_can_have_its_own_motion_size() {
+        let mut config = example();
+        let id = config.cameras[0].id.clone();
+        assert_eq!(config.motion_for(&config.cameras[0]), config.motion);
+        camera(&mut config, &id).motion_contour_area = Some(0.0005);
+        assert_eq!(config.motion_for(&config.cameras[0]).contour_area, 0.0005);
+        assert_eq!(problems(&config), Vec::<String>::new());
+        camera(&mut config, &id).motion_contour_area = Some(2.0);
+        assert_problem(&config, "motion_contour_area");
+    }
+
+    #[test]
+    fn two_live_cameras_can_show_the_same_place() {
+        let good = example();
+        let ids: Vec<String> = good.cameras.iter().map(|c| c.id.clone()).collect();
+        let link = |config: &mut Config, id: &str, other: &str| {
+            camera(config, id).same_view_as = Some(other.into());
+        };
+        let mut config = good.clone();
+        link(&mut config, &ids[0], &ids[1]);
+        camera(&mut config, &ids[0]).same_view_area = Some([0.165, 0.11, 1.0, 0.86]);
+        assert_eq!(problems(&config), Vec::<String>::new());
+        // From both sides, or a third camera: one link per camera.
+        link(&mut config, &ids[1], &ids[0]);
+        assert_problem(&config, "set it on one of them");
+        // Itself, nobody, or a battery camera.
+        for other in [ids[0].as_str(), "nobody", ids[4].as_str()] {
+            let mut config = good.clone();
+            link(&mut config, &ids[0], other);
+            assert_problem(&config, "must name another camera");
+        }
+        let mut config = good.clone();
+        link(&mut config, &ids[0], &ids[1]);
+        camera(&mut config, &ids[0]).same_view_area = Some([0.8, 0.1, 0.2, 0.9]);
+        assert_problem(&config, "same_view_area");
     }
 
     #[test]

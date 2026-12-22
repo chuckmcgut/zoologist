@@ -91,7 +91,10 @@ clips: 10–60 GB, depending on how busy your cameras are and how long you keep 
      `{ cervidae = "white-tailed deer" }`. An answer of "deer family" then becomes that species.
    - `motion_mask`: areas to ignore, such as a timestamp overlay.
    - `warm_motion_only = true`: for a thermal camera. Only something warm that moves is motion; branches
-     moving in the cold part of the view are ignored.
+     moving in the cold part of the view are ignored. Give it a small `motion_contour_area`
+     (`0.0005`) too, so that a marten in a tree is large enough to count.
+   - `same_view_as`: for two cameras that show the same place, such as the colour and thermal sides of
+     one camera. What one sees points the other's detector there and keeps an animal's clip running.
    - `[retention]` and `[recording]`: how long, and how many gigabytes of, clips and recordings to keep.
 
    Paths may stay relative (`models/…`): inside the container they point to the mounted folders.

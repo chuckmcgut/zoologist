@@ -146,6 +146,7 @@ impl ClipAnalyser {
             tiles_until: hub_clip
                 .then(|| start + chrono::Duration::seconds(crate::hub_import::TILE_SECONDS)),
             model_size: config.models.get(detector_key).map(|m| m.input_size),
+            looks_only: false,
         };
         // A live camera's sharp looks: the main recording's frame at the same moment.
         let sharp = main
@@ -165,7 +166,20 @@ impl ClipAnalyser {
             &config, camera, &detector, info, samples, start, options, sharp,
         )?;
         let updates = if hub_clip {
-            crate::hub_import::merge_recording_events(updates, config.species.max_crops_per_event)
+            let first = crate::hub_import::merge_recording_events(
+                updates,
+                config.species.max_crops_per_event,
+            );
+            let again = match main {
+                Some((path, offset)) => crate::hub_import::look_again(
+                    &config, camera, &detector, &first, clip, start, path, offset,
+                )?,
+                None => None,
+            };
+            if again.is_some() {
+                println!("  nothing found in the sub stream: found at full resolution");
+            }
+            again.unwrap_or(first)
         } else {
             updates
         };

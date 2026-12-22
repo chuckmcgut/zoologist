@@ -210,6 +210,7 @@ impl Pipeline {
         let mut recorders = RecorderDone::new();
         // One Hub login for every snapshot: sharp looks here, sharp views in the writer.
         let snapshotter = Snapshotter::default();
+        let mut links = crate::linked::links(&config);
 
         for camera in config.enabled_cameras() {
             if camera.kind == CameraKind::HubClips {
@@ -294,6 +295,7 @@ impl Pipeline {
                 runtime.analysis.clone(),
                 AnalysisOptions::default(),
                 sharp_look(&config, camera, &snapshotter),
+                links.remove(&camera.id),
             )?);
             background.push(spawn_latest_writer(
                 runtime.latest.clone(),

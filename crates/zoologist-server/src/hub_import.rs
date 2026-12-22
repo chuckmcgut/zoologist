@@ -8,7 +8,7 @@
 //! found in it. Detection jobs use the pool's low-priority queue, so live cameras never wait.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use zoologist_vision::pool::DetectorHandle;
 
 use crate::analysis::{AnalysisOptions, CameraUpdate, analyse_recording};
 use crate::app::{ApiEvent, AppState};
+use crate::sharp_look::SharpLook;
 use crate::snapshots;
 use crate::writer::{HubClip, HubClips};
 
@@ -190,6 +191,87 @@ pub fn merge_recording_events(updates: Vec<EventUpdate>, max_crops: usize) -> Ve
             }
         })
         .collect()
+}
+
+/// A second look at a recording in which no person, vehicle or animal was found: the motion in
+/// `clip` (the sub stream) is checked in `main`, the same recording at full resolution, which it
+/// joins `main_offset` seconds in. Returns the events if there is an animal after all.
+#[allow(clippy::too_many_arguments)]
+pub fn look_again(
+    config: &Arc<Config>,
+    cam: &CameraConfig,
+    detector: &DetectorHandle,
+    first: &[EventUpdate],
+    clip: &Path,
+    start: DateTime<Utc>,
+    main: &Path,
+    main_offset: f64,
+) -> Result<Option<Vec<EventUpdate>>> {
+    if !wants_second_look(config, cam, first) {
+        return Ok(None);
+    }
+    let (info, entries) = read_mp4_index(clip)?;
+    let samples = read_samples(clip, &entries)?;
+    let (ffmpeg, main) = (config.video.ffmpeg_path.clone(), main.to_path_buf());
+    let sharp = SharpLook {
+        fetch: Arc::new(move |at| {
+            let offset = (at - start).num_milliseconds() as f64 / 1000.0 + main_offset;
+            snapshots::ffmpeg_frame(&ffmpeg, &main, offset)
+        }),
+        wait: true,
+    };
+    let options = AnalysisOptions {
+        background: true,
+        model_size: config
+            .models
+            .get(config.detector_for(cam))
+            .map(|m| m.input_size),
+        looks_only: true,
+        ..Default::default()
+    };
+    let (updates, _) = analyse_recording(
+        config,
+        cam,
+        detector,
+        info,
+        samples,
+        start,
+        options,
+        Some(sharp),
+    )?;
+    let updates = merge_recording_events(updates, config.species.max_crops_per_event);
+    let animal = updates.iter().any(|u| {
+        matches!(
+            u,
+            EventUpdate::Started {
+                label: Label::Animal,
+                ..
+            }
+        )
+    });
+    Ok(animal.then_some(updates))
+}
+
+/// Whether [`look_again`] has something to do: nothing but motion was found.
+fn wants_second_look(config: &Config, cam: &CameraConfig, updates: &[EventUpdate]) -> bool {
+    config.inference.sharp_look_seconds > 0.0
+        && cam.labels.contains(&Label::Animal)
+        && !updates
+            .iter()
+            .any(|u| matches!(u, EventUpdate::Started { label, .. } if *label != Label::Motion))
+}
+
+/// A recording's main stream, downloaded for as long as this lives.
+struct MainRecording {
+    path: PathBuf,
+    start: DateTime<Utc>,
+    name: String,
+}
+
+impl Drop for MainRecording {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// What the importer of one Hub is doing, for `/health` and the UI.
@@ -389,7 +471,8 @@ impl Importer {
             },
         );
 
-        let (started_events, first_frame) = self.analyse(client, cam, file, info, samples)?;
+        let (started_events, first_frame) =
+            self.analyse(client, cam, file, &path, info, samples)?;
         tracing::info!(
             camera = %cam.id,
             file = %file.name,
@@ -411,6 +494,54 @@ impl Importer {
         }
     }
 
+    /// Downloads the main stream of the recording `file`. `None` (with a warning) if the Hub does
+    /// not have it or ffmpeg cannot read it.
+    fn main_recording(
+        &self,
+        client: &mut HubClient,
+        cam: &CameraConfig,
+        file: &HubFile,
+    ) -> Option<MainRecording> {
+        let channel = cam.channel?;
+        let tz = self.config.station.timezone;
+        let slack = chrono::Duration::seconds(2);
+        let main = match client.search(channel, "main", file.start - slack, file.end + slack, tz) {
+            Ok(files) => files
+                .into_iter()
+                .min_by_key(|f| (f.start - file.start).num_milliseconds().abs())?,
+            Err(e) => {
+                tracing::warn!(camera = %cam.id, "no main recording to look at: {e}");
+                return None;
+            }
+        };
+        let path = self
+            .data_dir
+            .join("tmp")
+            .join(format!("{}-main.mp4", cam.id));
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&self.data_dir));
+        // From here on the file is removed whatever happens.
+        let out = MainRecording {
+            path,
+            start: main.start,
+            name: main.name.clone(),
+        };
+        if let Err(e) = client.download(&main, &out.path) {
+            tracing::warn!(camera = %cam.id, "cannot download the main recording: {e}");
+            return None;
+        }
+        let ffmpeg = &self.config.video.ffmpeg_path;
+        if snapshots::ffmpeg_frame(ffmpeg, &out.path, 0.0).is_none() {
+            tracing::warn!(
+                camera = %cam.id,
+                "cannot read the main recording with {} (install ffmpeg, or use the image with \
+                 ffmpeg); only the sub stream is used",
+                ffmpeg.display()
+            );
+            return None;
+        }
+        Some(out)
+    }
+
     /// Feeds the recording through the live analysis code. Returns how many events started,
     /// and the first decoded frame.
     fn analyse(
@@ -418,6 +549,7 @@ impl Importer {
         client: &mut HubClient,
         cam: &CameraConfig,
         file: &HubFile,
+        clip: &Path,
         info: zoologist_video::stream::StreamInfo,
         samples: Vec<zoologist_video::mp4w::Sample>,
     ) -> Result<(usize, Option<Frame>)> {
@@ -429,6 +561,7 @@ impl Importer {
                 .models
                 .get(self.config.detector_for(cam))
                 .map(|m| m.input_size),
+            looks_only: false,
         };
         let (updates, first) = analyse_recording(
             &self.config,
@@ -441,7 +574,35 @@ impl Importer {
             None,
         )?;
         let mut updates = merge_recording_events(updates, self.config.species.max_crops_per_event);
-        self.sharpen(client, cam, file, &mut updates);
+        let mut main = None;
+        if wants_second_look(&self.config, cam, &updates) {
+            main = self.main_recording(client, cam, file);
+            if let Some(main) = &main {
+                let offset = (file.start - main.start).num_milliseconds() as f64 / 1000.0;
+                let started = Instant::now();
+                let again = look_again(
+                    &self.config,
+                    cam,
+                    &self.detector,
+                    &updates,
+                    clip,
+                    file.start,
+                    &main.path,
+                    offset,
+                )?;
+                tracing::info!(
+                    camera = %cam.id,
+                    file = %file.name,
+                    animal = again.is_some(),
+                    secs = format!("{:.1}", started.elapsed().as_secs_f32()),
+                    "nothing found: looked again at full resolution"
+                );
+                if let Some(again) = again {
+                    updates = again;
+                }
+            }
+        }
+        self.sharpen(client, cam, file, main, &mut updates);
         let started = updates
             .iter()
             .filter(|u| matches!(u, EventUpdate::Started { .. }))
@@ -461,13 +622,15 @@ impl Importer {
     /// Adds sharp views of each animal from the recording's main stream (`species.snapshots`):
     /// the main recording (often H.265, 5120×1440 on the owner's panorama camera where the sub
     /// stream is 1536×432) is downloaded, ffmpeg takes the frames of the animal's best views, and
-    /// the detector finds the animal in them again. Nothing changes if ffmpeg or the main
+    /// the detector finds the animal in them again. `main`: that recording, if it is here
+    /// already. Nothing changes if ffmpeg or the main
     /// recording is missing.
     fn sharpen(
         &self,
         client: &mut HubClient,
         cam: &CameraConfig,
         file: &HubFile,
+        main: Option<MainRecording>,
         updates: &mut [EventUpdate],
     ) {
         if !self.config.species.snapshots || !self.config.species.enabled {
@@ -485,28 +648,9 @@ impl Importer {
         if animals.is_empty() {
             return;
         }
-        let Some(channel) = cam.channel else { return };
-        let tz = self.config.station.timezone;
-        let slack = chrono::Duration::seconds(2);
-        let main = match client.search(channel, "main", file.start - slack, file.end + slack, tz) {
-            Ok(files) => files
-                .into_iter()
-                .min_by_key(|f| (f.start - file.start).num_milliseconds().abs()),
-            Err(e) => {
-                tracing::warn!(camera = %cam.id, "no main recording to sharpen from: {e}");
-                None
-            }
-        };
-        let Some(main) = main else { return };
-        let tmp = self
-            .data_dir
-            .join("tmp")
-            .join(format!("{}-main.mp4", cam.id));
-        let _ = std::fs::create_dir_all(tmp.parent().unwrap_or(&self.data_dir));
-        if let Err(e) = client.download(&main, &tmp) {
-            tracing::warn!(camera = %cam.id, "cannot download the main recording: {e}");
+        let Some(main) = main.or_else(|| self.main_recording(client, cam, file)) else {
             return;
-        }
+        };
         let ffmpeg = &self.config.video.ffmpeg_path;
         let mut sharp = 0;
         for u in updates.iter_mut() {
@@ -520,15 +664,8 @@ impl Importer {
             for crop in crops.iter() {
                 let offset =
                     (crop.frame.captured_at - main.start).num_milliseconds() as f64 / 1000.0;
-                let Some(jpeg) = snapshots::ffmpeg_frame(ffmpeg, &tmp, offset) else {
-                    tracing::warn!(
-                        camera = %cam.id,
-                        "cannot read the main recording with {} (install ffmpeg, or use the \
-                         image with ffmpeg); animals are named from the sub stream",
-                        ffmpeg.display()
-                    );
-                    let _ = std::fs::remove_file(&tmp);
-                    return;
+                let Some(jpeg) = snapshots::ffmpeg_frame(ffmpeg, &main.path, offset) else {
+                    continue;
                 };
                 let located =
                     snapshots::snap_from_jpeg(&jpeg, crop.bbox, &cam.id, crop.frame.captured_at)
@@ -546,7 +683,6 @@ impl Importer {
             sharp += extra.len();
             crops.extend(extra);
         }
-        let _ = std::fs::remove_file(&tmp);
         tracing::info!(camera = %cam.id, file = %main.name, sharp, "sharp views from the main recording");
     }
 

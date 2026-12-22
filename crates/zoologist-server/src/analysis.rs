@@ -14,6 +14,7 @@ use zoologist_vision::regions::{add_tiles, select_regions, tile_regions};
 use zoologist_vision::tracker::Tracker;
 
 use crate::app::AnalysisStats;
+use crate::linked::Link;
 use crate::sharp_look::{Looker, SharpLook};
 
 /// An event update and the camera it belongs to.
@@ -29,6 +30,9 @@ pub struct AnalysisOptions {
     pub tiles_until: Option<chrono::DateTime<chrono::Utc>>,
     /// The detector's input size, when it is not `inference.detector` (a Hub's own detector).
     pub model_size: Option<u32>,
+    /// Only take sharp looks: the frames themselves were analysed before and held nothing. The
+    /// whole picture is looked at as well as the motion, since the animal may stand still.
+    pub looks_only: bool,
 }
 
 /// Detector runs in a row that found nothing, on frames with motion, before a live camera's
@@ -40,12 +44,17 @@ const IDLE_FORGET: chrono::Duration = chrono::Duration::seconds(10);
 const LOOK_AFTER: chrono::Duration = chrono::Duration::milliseconds(500);
 /// A gap in the motion this long, and it starts again.
 const MOTION_GAP: chrono::Duration = chrono::Duration::seconds(1);
+/// Time between sharp looks at a recording, at most.
+const RECORDED_LOOK_EVERY: chrono::Duration = chrono::Duration::seconds(1);
+/// Time between looks at the whole picture of a recording, while no animal is found.
+const SWEEP_EVERY: chrono::Duration = chrono::Duration::seconds(4);
 /// No sharp look for this long after the detector found something it is sure of.
 const SURE_FOR: chrono::Duration = chrono::Duration::seconds(1);
 
 /// Starts the analysis thread of `camera`. It ends when `frames` closes, after ending every
 /// open event. `sharp`: where full-resolution pictures of the view come from, for a second
-/// look at small motion (`inference.sharp_look_seconds`).
+/// look at small motion (`inference.sharp_look_seconds`). `link`: the camera that shows the same
+/// place (`same_view_as`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_analysis(
     camera: CameraConfig,
@@ -57,6 +66,7 @@ pub fn spawn_analysis(
     stats: Arc<RwLock<AnalysisStats>>,
     options: AnalysisOptions,
     sharp: Option<SharpLook>,
+    link: Option<Link>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(format!("analyse-{}", camera.id))
@@ -70,6 +80,7 @@ pub fn spawn_analysis(
             let keepalive = chrono::Duration::milliseconds(
                 (config.inference.keepalive_seconds * 1000.0) as i64,
             );
+            let motion_config = config.motion_for(&camera);
             let mut motion: Option<MotionDetector> = None;
             let mut tracker = Tracker::new(
                 &config.tracking_for(&camera),
@@ -78,12 +89,16 @@ pub fn spawn_analysis(
             let max_event = chrono::Duration::milliseconds(
                 (config.recording.max_event_minutes * 60_000.0) as i64,
             );
-            let mut events = EventManager::new(camera.id.clone(), &camera.labels, &config.motion)
+            let mut events = EventManager::new(camera.id.clone(), &camera.labels, &motion_config)
                 .with_max_event_length(Some(max_event));
             let wants_objects = camera.labels.iter().any(|l| *l != Label::Motion);
-            let look_every = chrono::Duration::milliseconds(
+            let mut look_every = chrono::Duration::milliseconds(
                 (config.inference.sharp_look_seconds * 1000.0) as i64,
             );
+            if options.looks_only {
+                // A recording lasts a few seconds, and nothing live waits for it.
+                look_every = look_every.min(RECORDED_LOOK_EVERY);
+            }
             let mut looker = match (sharp, &detector) {
                 (Some(look), Some(pool))
                     if camera.labels.contains(&Label::Animal)
@@ -105,6 +120,7 @@ pub fn spawn_analysis(
             let mut last_look: Option<chrono::DateTime<chrono::Utc>> = None;
             // While looks find an animal, look twice as often.
             let mut next_look = look_every;
+            let mut last_sweep: Option<chrono::DateTime<chrono::Utc>> = None;
             let mut last_sure: Option<chrono::DateTime<chrono::Utc>> = None;
             let mut motion_since: Option<chrono::DateTime<chrono::Utc>> = None;
             let send = |ups: Vec<EventUpdate>| {
@@ -128,7 +144,7 @@ pub fn spawn_analysis(
                 *latest.write().unwrap_or_else(|e| e.into_inner()) = Some(frame.clone());
                 let md = motion.get_or_insert_with(|| {
                     MotionDetector::new(
-                        &config.motion,
+                        &motion_config,
                         frame.width,
                         frame.height,
                         &camera.motion_mask,
@@ -136,15 +152,16 @@ pub fn spawn_analysis(
                     .warm_only(camera.warm_motion_only)
                 });
                 let boxes = md.process(&frame);
+                let linked = link.as_ref().map_or_else(Vec::new, |l| l.seen(now));
 
                 let keep = tracker.keepalive_due(now, keepalive);
                 let tiles = options.tiles_until.is_some_and(|until| now < until);
-                let regions = if !wants_objects || detector.is_none() {
+                let regions = if !wants_objects || detector.is_none() || options.looks_only {
                     Vec::new()
                 } else if tiles {
                     tile_regions(frame.width, frame.height)
                 } else {
-                    let picked = select_regions(
+                    let mut picked = select_regions(
                         &boxes,
                         &keep,
                         frame.width,
@@ -152,6 +169,15 @@ pub fn spawn_analysis(
                         model_size,
                         config.inference.max_regions_per_frame,
                     );
+                    // Where the linked camera sees something, one more look, unless that spot
+                    // is looked at already.
+                    let there =
+                        select_regions(&linked, &[], frame.width, frame.height, model_size, 1);
+                    if let Some(r) = there.first()
+                        && !picked.contains(r)
+                    {
+                        picked.push(*r);
+                    }
                     if options.background {
                         add_tiles(picked, frame.width, frame.height)
                     } else {
@@ -169,6 +195,7 @@ pub fn spawn_analysis(
                 let idle = !options.background
                     && !tiles
                     && keep.is_empty()
+                    && linked.is_empty()
                     && fruitless >= IDLE_AFTER_RUNS
                     && last_detect.is_some_and(|t| now - t < idle_every);
                 let regions = if idle { Vec::new() } else { regions };
@@ -212,8 +239,28 @@ pub fn spawn_analysis(
                 let mut track_events = track_events;
                 let mut looked = false;
                 if let Some(looker) = looker.as_mut() {
+                    let followed = animals(&tracker);
+                    if options.looks_only
+                        // A stump that is found again and again must not end the search.
+                        && !tracker
+                            .tracks()
+                            .iter()
+                            .any(|t| t.label == Label::Animal && t.travelled)
+                        && last_sweep.is_none_or(|t| now - t >= SWEEP_EVERY)
+                        && looker.ask_everywhere(now, frame.width)
+                    {
+                        last_sweep = Some(now);
+                        last_look = Some(now);
+                        looked = true;
+                    } else if options.looks_only
+                        && !followed.is_empty()
+                        && last_look.is_none_or(|t| now - t >= next_look)
+                        && looker.ask(now, &boxes, followed, frame.width)
+                    {
+                        last_look = Some(now);
+                        looked = true;
                     // Motion going on, nothing sure found: look at it at full resolution.
-                    if !boxes.is_empty()
+                    } else if !boxes.is_empty()
                         && motion_since.is_some_and(|t| now - t >= LOOK_AFTER)
                         && last_look.is_none_or(|t| now - t >= next_look)
                         && last_sure.is_none_or(|t| now - t > SURE_FOR)
@@ -223,7 +270,7 @@ pub fn spawn_analysis(
                         looked = true;
                     }
                     if let Some(found) = looker.answer() {
-                        next_look = if found.is_empty() {
+                        next_look = if found.is_empty() || options.looks_only {
                             look_every
                         } else {
                             look_every / 2
@@ -251,7 +298,12 @@ pub fn spawn_analysis(
                     }
                 }
                 let mut ups = events.on_track_events(track_events);
-                ups.extend(events.on_motion(now, &frame, &boxes, tracker.has_confirmed()));
+                if let Some(link) = &link {
+                    link.report(now, &boxes, &tracker);
+                    ups.extend(events.linked(now, !linked.is_empty()));
+                }
+                let objects = tracker.has_confirmed() || events.waiting();
+                ups.extend(events.on_motion(now, &frame, &boxes, objects));
                 if !send(ups) {
                     return;
                 }
@@ -259,6 +311,7 @@ pub fn spawn_analysis(
 
             // The stream ended (shutdown or end of file): close every open event.
             let mut ups = events.on_track_events(tracker.finish());
+            ups.extend(events.end_all_waiting());
             if let Some(now) = last_now {
                 ups.extend(events.end_motion(now));
             }
@@ -305,6 +358,7 @@ pub fn analyse_recording(
         Arc::default(),
         options,
         sharp,
+        None,
     )?;
     // Decode on a helper thread while this one collects event updates, so neither side can
     // block the other.
@@ -387,6 +441,7 @@ mod tests {
             Arc::default(),
             stats.clone(),
             AnalysisOptions::default(),
+            None,
             None,
         )
         .unwrap();

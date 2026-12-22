@@ -719,3 +719,49 @@ narrow one down.
 - **Checked** on that clip with `replay --species`. Before: an American marten for 1.0 s, and a
   "motion (still, unnamed animal)" for 0.8 s. Now: one American marten event for 4.0 s. The clip
   runs 3 s longer, to 5 s after the marten was last seen behind the bank.
+
+## 47. 2026-12-21: Two cameras that show the same place help each other
+
+- **Problem.** The marten of decision 46 climbed a pine and ran off across the snow. The thermal side
+  of the NC200 saw that, but the colour side had lost it and its clip was over. The thermal event
+  started late: up in the tree the marten was too small to count as motion.
+- **Decision.**
+  - `same_view_as = "<camera>"` links two live cameras (set on one of them, works both ways).
+    `same_view_area` says where the other picture lies in this one.
+  - A `warm_motion_only` camera tells the other where it sees motion. Any other camera only tells
+    where its detector follows an animal, since its motion is mostly branches and shadows.
+  - The other camera's detector looks at that spot, and an animal's event stays open until 5 s after
+    the linked camera last saw something, at most a minute after the camera's own last sighting. An
+    animal found again meanwhile joins the event. Events of people and vehicles end as before.
+  - `motion_contour_area` sets the smallest motion for one camera. The thermal side uses 0.0005
+    instead of 0.002.
+- **The view** was measured from trees both sides show: the thermal picture covers x 0.165 to 1.0 and
+  y 0.11 to 0.86 of the colour picture.
+- **Checked** by running the whole program on both clips of that visit, lined up in time (the colour
+  picture frozen after its clip ends). Colour event: 0.8 s before, 17 s now, its clip 27 s instead of
+  11 s. The thermal event starts 9.5 s earlier.
+- **Checked for false motion** on 67 minutes of thermal recording (a winter evening): one frame with
+  motion at either size. Not checked on a sunny day, when sun-warmed branches could count.
+
+## 48. 2026-12-21: A second look at Hub recordings in which nothing was found
+
+- **Problem.** Sharp looks (decision 45) only served live cameras. A battery camera's recording was
+  analysed in its sub stream, and an animal too small there was filed as motion.
+- **Decision.** When a recording holds no person, vehicle or animal, its main stream is downloaded and
+  looked at with the Hub's detector: the whole picture in 960 pixel tiles every 4 s, since the camera's
+  heat sensor saw something that may stand still, and once a second where something moves or an animal
+  was found. The usual rules decide what becomes an event. `sharp_look_seconds = 0` turns it off.
+- The smallest area checked is now 960 pixels whatever the detector's size. Counted in detector inputs
+  it was 1920 for the 640 detector, which is no sharper than the sub stream.
+- **Checked** with `replay --main`:
+  - A deer recording with its sub stream blurred until nothing was found in it: the deer is followed for
+    17 s and named.
+  - 11 recordings without an animal in them (night, and sun and shadows on snow): no animal event. A
+    stump is found at full resolution, and filed as motion for not moving.
+  - Still missed: a deer behind a snow bank with its head hidden. The detector does not know it at any
+    size.
+- **Checked** with `eval`: 151 of 180 cases right before and after, with the settings of decision 47 as
+  well. One thermal case has a motion event more.
+- **Cost.** One more download. Both passes together take 20 to 60 s on the M1 for a recording without an
+  animal, up to 2 minutes with one, behind the live cameras.
+- **Tool.** `hub-test --at` with `--channel` also fetches old recordings of a camera that is offline.

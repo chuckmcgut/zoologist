@@ -29,7 +29,8 @@ idle_motion_seconds = 1    # wind or rain: motion all the time and nothing found
                            # looks once in this many seconds until it finds something. 0 = every frame
 sharp_look_seconds = 3     # live cameras behind a Reolink Home Hub: while motion goes on and nothing
                            # sure is found, check a full-resolution snapshot of it this often for a
-                           # small animal. 0 = off
+                           # small animal. A battery camera's recording in which nothing was found
+                           # is checked in its main stream too (needs ffmpeg). 0 = both off
 
 # The same detector at 640: for `detector = "md-sorrel-640"` on a Reolink Hub (see there).
 # [models.md-sorrel-640]
@@ -143,6 +144,12 @@ labels = ["person", "vehicle", "animal", "motion"]   # drop "motion" for a view 
 # motion_mask = [[0.0,0.0, 0.3,0.0, 0.3,0.08, 0.0,0.08]]   # e.g. the timestamp overlay
 # warm_motion_only = true        # a thermal camera with a colour scale (blue/purple = cold, red to
                                  # yellow and white = hot): only something warm that moves is motion
+# motion_contour_area = 0.0005   # this camera's own motion.contour_area. A warm_motion_only camera has so
+                                 # little false motion that a marten up a tree can count
+# same_view_as = "thermal"       # another live camera that shows the same place (set it on one of the
+                                 # two). What one sees points the other's detector there, and keeps
+                                 # an animal's event open while the other still sees it
+# same_view_area = [0.165, 0.11, 1.0, 0.86]   # where the other picture lies in this one (x1, y1, x2, y2)
 # require_movement = []          # this camera's own tracking.require_movement. [] for a view of a
                                  # road where nothing parks: every vehicle seen is an event
 

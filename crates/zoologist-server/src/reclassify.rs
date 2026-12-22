@@ -350,6 +350,7 @@ fn animal_crops(
         background,
         tiles_until: Some(e.started_at + chrono::Duration::seconds(TILE_SECONDS)),
         model_size: None,
+        looks_only: false,
     };
     let (updates, _) = analyse_recording(
         config,

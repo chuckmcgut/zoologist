@@ -40,9 +40,11 @@ pub struct SharpLook {
 const MAX_AREAS: usize = 2;
 /// The area checked around a motion box, as a multiple of the box.
 const MARGIN: f32 = 1.5;
-/// The smallest area checked, in detector inputs. The marten was found in 960×960 cut-outs
-/// with a 320 detector; in 640 cut-outs an animal comes close to filling the picture.
-const MIN_SIDE_INPUTS: f32 = 3.0;
+/// The smallest area checked, in pixels of the full-resolution picture. The marten was found in
+/// 960×960 cut-outs; in 640 cut-outs an animal comes close to filling the picture.
+const MIN_SIDE: f32 = 960.0;
+/// Neighbouring tiles of a look at the whole picture share this much of their side.
+const TILE_OVERLAP: f32 = 0.125;
 /// An area is only checked if the detector sees it this much sharper than in the analysed
 /// stream: large motion is already seen well there.
 const MIN_GAIN: f32 = 1.5;
@@ -64,6 +66,8 @@ struct Request {
     /// Where animals being followed were last seen: checked first.
     animals: Vec<BBox>,
     analysed_width: u32,
+    /// Look at the whole picture, in tiles, and take animals that do not move too.
+    everywhere: bool,
 }
 
 impl Looker {
@@ -131,15 +135,31 @@ impl Looker {
         animals: Vec<BBox>,
         analysed_width: u32,
     ) -> bool {
-        if self.pending {
-            return false;
-        }
-        let request = Request {
+        self.send(Request {
             at,
             motion: motion.to_vec(),
             animals,
             analysed_width,
-        };
+            everywhere: false,
+        })
+    }
+
+    /// Asks for a look at the whole picture, in tiles: for a battery camera's recording, where
+    /// the camera's heat sensor saw something and the animal may be standing still.
+    pub fn ask_everywhere(&mut self, at: DateTime<Utc>, analysed_width: u32) -> bool {
+        self.send(Request {
+            at,
+            motion: Vec::new(),
+            animals: Vec::new(),
+            analysed_width,
+            everywhere: true,
+        })
+    }
+
+    fn send(&mut self, request: Request) -> bool {
+        if self.pending {
+            return false;
+        }
         self.pending = self.requests.try_send(request).is_ok();
         self.pending
     }
@@ -180,8 +200,12 @@ fn look_once(
         }
     };
     let (w, h) = image.dimensions();
-    let mut found = Vec::new();
-    let checked = areas(&r.animals, &r.motion, w, h, r.analysed_width, model_size);
+    let mut found: Vec<SharpDetection> = Vec::new();
+    let checked = if r.everywhere {
+        tiles(w, h, r.analysed_width, model_size)
+    } else {
+        areas(&r.animals, &r.motion, w, h, r.analysed_width, model_size)
+    };
     tracing::trace!(camera = %camera_id, motion = ?r.motion, areas = ?checked, "sharp look areas");
     for area in checked {
         let Ok(area) = snapshots::cut(&image, area, camera_id, r.at) else {
@@ -209,7 +233,28 @@ fn look_once(
         };
         for d in result.detections {
             let bbox = area.outside(&d.bbox).clamp();
-            if d.label != Label::Animal || !r.motion.iter().any(|m| overlaps(m, &bbox)) {
+            // What moved, or an animal found before.
+            let expected = r.everywhere
+                || r.motion
+                    .iter()
+                    .chain(&r.animals)
+                    .any(|m| overlaps(m, &bbox));
+            if d.label != Label::Animal || !expected {
+                continue;
+            }
+            // Tiles overlap: the same animal in two of them counts once.
+            if let Some(same) = found
+                .iter_mut()
+                .find(|f| overlaps(&f.detection.bbox, &bbox))
+            {
+                if same.detection.score >= d.score {
+                    continue;
+                }
+                *same = SharpDetection {
+                    detection: Detection { bbox, ..d.clone() },
+                    frame: area.frame.clone(),
+                    bbox: d.bbox,
+                };
                 continue;
             }
             found.push(SharpDetection {
@@ -220,6 +265,25 @@ fn look_once(
         }
     }
     found
+}
+
+/// Overlapping squares of [`MIN_SIDE`] that cover a `w × h` picture (normalised). None if the
+/// detector would see hardly more in them than in the analysed stream.
+fn tiles(w: u32, h: u32, analysed_width: u32, model_size: u32) -> Vec<BBox> {
+    let (wf, hf) = (w as f32, h as f32);
+    let side = MIN_SIDE.min(wf.min(hf));
+    if wf / analysed_width.max(1) as f32 * model_size as f32 / side < MIN_GAIN {
+        return Vec::new();
+    }
+    let starts = |long: f32| {
+        let step = side - TILE_OVERLAP * side;
+        let n = ((long - side) / step).ceil().max(0.0) as usize;
+        (0..=n).map(move |i| (long - side) * i as f32 / n.max(1) as f32)
+    };
+    starts(hf)
+        .flat_map(|y| starts(wf).map(move |x| (x, y)))
+        .map(|(x, y)| BBox::new(x / wf, y / hf, (x + side) / wf, (y + side) / hf))
+        .collect()
 }
 
 /// Whether an animal at `animal` may be what moved in `motion`.
@@ -260,9 +324,7 @@ fn areas(
             continue;
         }
         let longest = (b.width() * wf).max(b.height() * hf);
-        let side = (longest * MARGIN)
-            .max(MIN_SIDE_INPUTS * model_size as f32)
-            .min(wf.min(hf));
+        let side = (longest * MARGIN).max(MIN_SIDE).min(wf.min(hf));
         if scale * model_size as f32 / side < MIN_GAIN {
             continue;
         }
@@ -324,6 +386,31 @@ mod tests {
         assert!(a[0].x1 < 0.85 && a[0].x2 > 0.87, "{a:?}");
         // The same camera's sub stream as its main stream: nothing is gained.
         assert!(areas(&[], &parts, 1536, 432, 1536, 320).is_empty());
+    }
+
+    #[test]
+    fn tiles_cover_the_whole_picture_and_overlap() {
+        let t = tiles(5120, 1440, 1536, 640);
+        assert_eq!(t.len(), 12, "6 × 2");
+        assert_eq!((t[0].x1, t[0].y1), (0.0, 0.0));
+        let last = t[11];
+        assert!((last.x2 - 1.0).abs() < 1e-5 && (last.y2 - 1.0).abs() < 1e-5);
+        assert!(t[1].x1 < t[0].x2 && t[6].y1 < t[0].y2);
+        assert_eq!(tiles(3840, 2160, 896, 640).len(), 15, "5 × 3");
+        // The main stream is no sharper than the sub stream.
+        assert!(tiles(1536, 432, 1536, 640).is_empty());
+    }
+
+    /// The battery cameras' recordings: a 640 detector, and main streams that are only 3.3 and
+    /// 4.3 times as wide as the sub streams.
+    #[test]
+    fn a_larger_detector_checks_the_same_size_of_area() {
+        let fox = BBox::new(0.50, 0.5, 0.52, 0.6);
+        for (w, h, analysed) in [(5120, 1440, 1536), (3840, 2160, 896)] {
+            let a = areas(&[], &[fox], w, h, analysed, 640);
+            assert_eq!(a.len(), 1, "{w}×{h}");
+            assert!((a[0].width() * w as f32 - 960.0).abs() < 1.0, "{a:?}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod hub_import;
 pub mod hub_main;
 pub mod hub_test;
 pub mod janitor;
+pub mod linked;
 pub mod live;
 pub mod pipeline;
 pub mod prune;

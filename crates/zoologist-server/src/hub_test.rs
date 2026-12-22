@@ -82,7 +82,8 @@ pub fn fetch_at(
     let channels = client.channels().context("GetChannelstatus failed")?;
     let wanted = channels
         .iter()
-        .filter(|c| c.online && only_channel.is_none_or(|ch| ch == c.channel));
+        // An offline camera's old recordings are still on the Hub: ask for its channel by number.
+        .filter(|c| only_channel.map_or(c.online, |ch| ch == c.channel));
     for (c, stream) in wanted.flat_map(|c| [(c, "sub"), (c, "main")]) {
         let files = match client.search(c.channel, stream, at - margin, at + margin, tz) {
             Ok(files) => files,

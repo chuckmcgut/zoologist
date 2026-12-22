@@ -15,6 +15,13 @@ use crate::tracker::{BestCrop, Track, TrackEvent, median};
 const MOTION_GAP_MS: i64 = 1000;
 /// A motion event ends after this long without motion.
 const MOTION_END_MS: i64 = 5000;
+/// An animal's event stays open this long after a linked camera last saw something there.
+const LINKED_END_MS: i64 = 5000;
+/// But no longer than this after the camera itself last saw the animal.
+const LINKED_MAX_MS: i64 = 60_000;
+
+/// An animal found again overlapping its last box less than this has moved.
+const SAME_SPOT_IOU: f32 = 0.3;
 
 /// Identifies an event before the store has given it an id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -74,6 +81,9 @@ impl EventUpdate {
 /// again as a new track while the event is still open.
 #[derive(Clone)]
 struct Visit {
+    label: Label,
+    /// Where it was last seen.
+    last_bbox: BBox,
     /// When the current event started (a long visit is cut into several events).
     started_at: DateTime<Utc>,
     /// Its tracks that are still followed.
@@ -93,6 +103,8 @@ struct Visit {
 impl Visit {
     fn new(track: &Track) -> Self {
         Self {
+            label: track.label,
+            last_bbox: track.bbox,
             started_at: track.first_seen,
             open: vec![track.id],
             last_detected: None,
@@ -109,7 +121,10 @@ impl Visit {
 
     /// Adds what `track` saw.
     fn absorb(&mut self, track: &Track) {
-        self.last_detected = self.last_detected.max(Some(track.last_detected));
+        if self.last_detected.is_none_or(|t| track.last_detected >= t) {
+            self.last_detected = Some(track.last_detected);
+            self.last_bbox = track.bbox;
+        }
         self.scores.extend(&track.scores);
         self.moved |= track.travelled;
         if track.top_score() > self.crops_score {
@@ -156,6 +171,8 @@ pub struct EventManager {
     visits: HashMap<u64, Visit>,
     /// Tracks that joined another track's event ([`EventManager::join`]): that track's id.
     joined: HashMap<u64, u64>,
+    /// When a camera that shows the same place last saw something ([`EventManager::linked`]).
+    linked_at: Option<DateTime<Utc>>,
     /// Longer events are ended and continued as new ones (`None`: no limit).
     max_event: Option<chrono::Duration>,
     /// Start of the current run of continuous motion without objects.
@@ -179,6 +196,7 @@ impl EventManager {
             cooldown: ms(motion.motion_event_cooldown_seconds),
             visits: HashMap::new(),
             joined: HashMap::new(),
+            linked_at: None,
             max_event: None,
             motion_since: None,
             last_motion_seen: None,
@@ -274,8 +292,14 @@ impl EventManager {
                     };
                     visit.open.retain(|&t| t != track.id);
                     visit.absorb(&track);
-                    // The event goes on while any of its tracks is followed.
+                    // The event goes on while any of its tracks is followed, or an animal is
+                    // still seen by a linked camera (then `linked` ends it).
+                    let waits = visit.label == Label::Animal
+                        && self
+                            .linked_at
+                            .is_some_and(|t| visit.last_detected.is_some_and(|d| t > d));
                     if visit.open.is_empty()
+                        && !waits
                         && let Some(visit) = self.visits.remove(&id)
                     {
                         out.push(visit.ended(self.key(EventSource::Track(id))));
@@ -296,12 +320,20 @@ impl EventManager {
     /// its own: an animal that turns up half hidden behind a snow bank hardly moves, and alone
     /// it would be taken for a stump.
     fn join(&mut self, track: &Track) -> Option<EventUpdate> {
-        let refound = track.refound?;
-        let id = self.visit_of(refound.id);
+        let (id, elsewhere) = match track.refound {
+            Some(refound) => (self.visit_of(refound.id), refound.elsewhere),
+            // The tracker has given up on it, but its event is kept open by a linked camera.
+            None => self
+                .visits
+                .iter()
+                .filter(|(_, v)| v.open.is_empty() && v.label == track.label)
+                .max_by_key(|(_, v)| v.last_detected)
+                .map(|(id, v)| (*id, v.last_bbox.iou(&track.bbox) < SAME_SPOT_IOU))?,
+        };
         let key = self.key(EventSource::Track(id));
         let visit = self.visits.get_mut(&id)?;
         visit.open.push(track.id);
-        visit.moved |= refound.elsewhere;
+        visit.moved |= elsewhere;
         self.joined.insert(track.id, id);
         tracing::debug!(
             event_track = id,
@@ -313,6 +345,59 @@ impl EventManager {
             top_score: track.top_score().max(visit.top_score()),
             best: track.best().cloned(),
         })
+    }
+
+    /// Call once per frame of a camera that is linked to another one showing the same place.
+    /// `seen`: the other camera sees something there now. An animal's event stays open while it
+    /// does, though this camera has lost the animal (a marten climbing a dark trunk), and lasts
+    /// until the other camera saw it last.
+    pub fn linked(&mut self, now: DateTime<Utc>, seen: bool) -> Vec<EventUpdate> {
+        if seen {
+            self.linked_at = Some(now);
+            if let Some(motion) = &mut self.active_motion {
+                motion.last_motion = now;
+            }
+        }
+        let ms = chrono::Duration::milliseconds;
+        let quiet = self.linked_at.is_none_or(|t| now - t > ms(LINKED_END_MS));
+        let over: Vec<u64> = self
+            .visits
+            .iter()
+            .filter(|(_, v)| {
+                v.open.is_empty()
+                    && (quiet
+                        || self.too_long(v.started_at, now)
+                        || v.last_detected.is_none_or(|t| now - t > ms(LINKED_MAX_MS)))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        over.into_iter()
+            .filter_map(|id| self.end_waiting(id))
+            .collect()
+    }
+
+    /// `true` while an animal's event is only kept open by a linked camera.
+    pub fn waiting(&self) -> bool {
+        self.visits.values().any(|v| v.open.is_empty())
+    }
+
+    /// Ends the events that only a linked camera keeps open (shutdown).
+    pub fn end_all_waiting(&mut self) -> Vec<EventUpdate> {
+        let ids: Vec<u64> = self
+            .visits
+            .iter()
+            .filter(|(_, v)| v.open.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.end_waiting(id))
+            .collect()
+    }
+
+    fn end_waiting(&mut self, id: u64) -> Option<EventUpdate> {
+        let mut visit = self.visits.remove(&id)?;
+        visit.last_detected = visit.last_detected.max(self.linked_at);
+        Some(visit.ended(self.key(EventSource::Track(id))))
     }
 
     /// Handles the motion result of one frame. `objects_active` is true while the tracker has
@@ -703,6 +788,84 @@ mod tests {
             sim.names(),
             vec!["start animal", "start animal", "end track", "end track"]
         );
+    }
+
+    /// As `Sim::step` for a camera linked to one that shows the same place.
+    fn linked_step(sim: &mut Sim, ms: i64, seen: bool, dets: &[Detection]) {
+        sim.step(ms, &[], dets);
+        for u in sim.events.linked(t(ms), seen) {
+            if let EventUpdate::Ended {
+                ended_at, moved, ..
+            } = u
+            {
+                sim.ended.push((ended_at, moved));
+                sim.log.push((ms, "end linked".into()));
+            }
+        }
+    }
+
+    /// The colour camera sees a marten for a second. The thermal camera sees it climb a tree
+    /// until second 15, and then nothing. The event lasts until second 15, not second 1.
+    #[test]
+    fn a_linked_camera_keeps_an_animals_event_open_while_it_sees_something() {
+        let mut sim = Sim::new();
+        for i in 0..5 {
+            linked_step(&mut sim, i * 200, false, &[animal(0.30, 0.83)]);
+        }
+        for i in 5..150 {
+            linked_step(&mut sim, i * 200, (20..=75).contains(&i), &[]);
+        }
+        assert_eq!(sim.names(), vec!["start animal", "end linked"]);
+        assert_eq!(sim.ended[0].0, t(15_000));
+        assert!(sim.log[1].0 <= 20_400, "{:?}", sim.log);
+    }
+
+    /// The same, and at second 14 the marten runs across the snow in view of the colour camera,
+    /// long after its tracker gave up: still one event, and it moved.
+    #[test]
+    fn an_animal_back_while_its_event_waits_joins_it() {
+        let mut sim = Sim::new();
+        for i in 0..5 {
+            linked_step(&mut sim, i * 200, false, &[animal(0.30, 0.83)]);
+        }
+        for i in 5..70 {
+            linked_step(&mut sim, i * 200, i >= 20, &[]);
+        }
+        for i in 70..75 {
+            linked_step(&mut sim, i * 200, true, &[animal(0.60, 0.80)]);
+        }
+        for i in 75..150 {
+            linked_step(&mut sim, i * 200, false, &[]);
+        }
+        assert_eq!(sim.names().len(), 2, "{:?}", sim.log);
+        assert_eq!(sim.ended, vec![(t(74 * 200), true)]);
+    }
+
+    /// Something warm that never goes away does not keep the event open for ever.
+    #[test]
+    fn a_linked_camera_keeps_an_event_open_for_a_minute_at_most() {
+        let mut sim = Sim::new();
+        for i in 0..5 {
+            linked_step(&mut sim, i * 200, true, &[animal(0.30, 0.83)]);
+        }
+        for i in 5..600 {
+            linked_step(&mut sim, i * 200, true, &[]);
+        }
+        assert_eq!(sim.names(), vec!["start animal", "end linked"]);
+        assert!((60_000..62_000).contains(&sim.log[1].0), "{:?}", sim.log);
+    }
+
+    /// A person's event ends as ever, whatever the other camera sees.
+    #[test]
+    fn only_animals_wait_for_the_linked_camera() {
+        let mut sim = Sim::new();
+        for i in 0..5 {
+            linked_step(&mut sim, i * 200, true, &[person(0.3)]);
+        }
+        for i in 5..60 {
+            linked_step(&mut sim, i * 200, true, &[]);
+        }
+        assert_eq!(sim.names(), vec!["start person", "end track"]);
     }
 
     #[test]
