@@ -698,3 +698,24 @@ narrow one down.
   about half a second of one core. The busy hour above needed 297, about 2.5 minutes of one core.
 - **Tool.** `hub-test --at "2026-12-10 19:30:35"` lists the Hub's recordings around that time and
   downloads the sub- and main-stream files that cover it, for `replay --main`.
+
+## 46. 2026-12-18: An animal found again joins its open event
+
+- **Problem.** A marten crossed the snow in front of the NC200 for a second, went over a snow bank and
+  showed half of itself behind an object on top of it. The tracker lost it and, 2 s later, started a
+  new track in the new spot. That made two events. The first clip ended 5 s after the first
+  sighting, while the marten was still there. The second sighting hardly moved, and SpeciesNet took
+  the half-hidden marten for a bird (0.49). So it was taken for a stump ("still, unnamed animal") and
+  deleted. The thermal side showed the marten climbing a pine and running off afterwards.
+- **Decision.** When a track is confirmed while a track of the same label is lost but not yet ended
+  (last seen before the new one was first seen, and not since), it is the same object found again.
+  It joins that track's event instead of starting one:
+  - the event ends when its last track ends, so the clip goes on to the last sighting;
+  - it counts as moving if the new track turned up somewhere else (boxes overlap less than
+    `tracking.iou_match`), even if neither track moved on its own;
+  - the animal is named from the views of the track the detector was surest of. Averaging the
+    half-hidden "bird" in with the clear "American marten" (0.79) left the marten unnamed.
+- Two animals in view at the same time stay two events: the first was not lost.
+- **Checked** on that clip with `replay --species`. Before: an American marten for 1.0 s, and a
+  "motion (still, unnamed animal)" for 0.8 s. Now: one American marten event for 4.0 s. The clip
+  runs 3 s longer, to 5 s after the marten was last seen behind the bank.

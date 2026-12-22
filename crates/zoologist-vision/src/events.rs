@@ -7,7 +7,9 @@ use chrono::{DateTime, Utc};
 use zoologist_core::config::MotionConfig;
 use zoologist_core::{BBox, CameraId, Frame, Label};
 
-use crate::tracker::{BestCrop, TrackEvent};
+use std::collections::HashMap;
+
+use crate::tracker::{BestCrop, Track, TrackEvent, median};
 
 /// Motion stops counting as continuous after a gap this long.
 const MOTION_GAP_MS: i64 = 1000;
@@ -68,6 +70,75 @@ impl EventUpdate {
     }
 }
 
+/// The event of one object: usually one track, but the tracker may lose an animal and find it
+/// again as a new track while the event is still open.
+#[derive(Clone)]
+struct Visit {
+    /// When the current event started (a long visit is cut into several events).
+    started_at: DateTime<Utc>,
+    /// Its tracks that are still followed.
+    open: Vec<u64>,
+    /// What its tracks that have ended left, since `started_at`.
+    last_detected: Option<DateTime<Utc>>,
+    scores: Vec<f32>,
+    moved: bool,
+    /// The views of the track the detector was surest of, and that score. They name the
+    /// animal alone: another track may be the animal half hidden, which SpeciesNet takes for
+    /// something else (a marten's back behind a snow bank looked like a bird), and averaged in,
+    /// it would leave the animal unnamed.
+    crops: Vec<BestCrop>,
+    crops_score: f32,
+}
+
+impl Visit {
+    fn new(track: &Track) -> Self {
+        Self {
+            started_at: track.first_seen,
+            open: vec![track.id],
+            last_detected: None,
+            scores: Vec::new(),
+            moved: false,
+            crops: Vec::new(),
+            crops_score: f32::NEG_INFINITY,
+        }
+    }
+
+    fn top_score(&self) -> f32 {
+        self.scores.iter().copied().fold(0.0, f32::max)
+    }
+
+    /// Adds what `track` saw.
+    fn absorb(&mut self, track: &Track) {
+        self.last_detected = self.last_detected.max(Some(track.last_detected));
+        self.scores.extend(&track.scores);
+        self.moved |= track.travelled;
+        if track.top_score() > self.crops_score {
+            self.crops = track.all_crops();
+            self.crops_score = track.top_score();
+        }
+    }
+
+    /// Starts the next part of a long visit at `now`: what was seen belongs to the part before.
+    fn restart(&mut self, now: DateTime<Utc>) {
+        self.started_at = now;
+        self.last_detected = None;
+        self.scores.clear();
+        self.crops.clear();
+        self.crops_score = f32::NEG_INFINITY;
+    }
+
+    fn ended(self, key: EventKey) -> EventUpdate {
+        EventUpdate::Ended {
+            key,
+            ended_at: self.last_detected.unwrap_or(self.started_at),
+            top_score: self.top_score(),
+            median_score: median(&self.scores),
+            crops: self.crops,
+            moved: self.moved,
+        }
+    }
+}
+
 struct MotionEvent {
     id: u64,
     started_at: DateTime<Utc>,
@@ -80,9 +151,11 @@ pub struct EventManager {
     labels: Vec<Label>,
     min_motion: chrono::Duration,
     cooldown: chrono::Duration,
-    /// Track ids that were reported as Started (labels not in `labels` are never reported),
-    /// with when their current event started.
-    started_tracks: std::collections::HashMap<u64, DateTime<Utc>>,
+    /// Open events of tracks, by the id of the track that started them (labels not in `labels`
+    /// are never reported).
+    visits: HashMap<u64, Visit>,
+    /// Tracks that joined another track's event ([`EventManager::join`]): that track's id.
+    joined: HashMap<u64, u64>,
     /// Longer events are ended and continued as new ones (`None`: no limit).
     max_event: Option<chrono::Duration>,
     /// Start of the current run of continuous motion without objects.
@@ -104,7 +177,8 @@ impl EventManager {
             labels: labels.to_vec(),
             min_motion: ms(motion.motion_event_min_seconds),
             cooldown: ms(motion.motion_event_cooldown_seconds),
-            started_tracks: Default::default(),
+            visits: HashMap::new(),
+            joined: HashMap::new(),
             max_event: None,
             motion_since: None,
             last_motion_seen: None,
@@ -143,7 +217,11 @@ impl EventManager {
                         continue;
                     }
                     let Some(best) = track.best() else { continue };
-                    self.started_tracks.insert(track.id, track.first_seen);
+                    if let Some(update) = self.join(&track) {
+                        out.push(update);
+                        continue;
+                    }
+                    self.visits.insert(track.id, Visit::new(&track));
                     out.push(EventUpdate::Started {
                         key: self.key(EventSource::Track(track.id)),
                         label: track.label,
@@ -155,23 +233,19 @@ impl EventManager {
                     });
                 }
                 TrackEvent::Updated(track) => {
-                    let Some(&started_at) = self.started_tracks.get(&track.id) else {
+                    let id = self.visit_of(track.id);
+                    let Some(visit) = self.visits.get(&id) else {
                         continue;
                     };
                     let now = track.last_detected;
-                    if self.too_long(started_at, now)
+                    let key = self.key(EventSource::Track(id));
+                    if self.too_long(visit.started_at, now)
                         && let Some(best) = track.best()
                     {
                         // End this part and go on with a new event from here.
-                        let key = self.key(EventSource::Track(track.id));
-                        out.push(EventUpdate::Ended {
-                            key: key.clone(),
-                            ended_at: now,
-                            top_score: track.top_score(),
-                            median_score: track.median_score(),
-                            crops: track.all_crops(),
-                            moved: track.travelled,
-                        });
+                        let mut ended = visit.clone();
+                        ended.absorb(&track);
+                        out.push(ended.ended(key.clone()));
                         out.push(EventUpdate::Started {
                             key,
                             label: track.label,
@@ -181,30 +255,64 @@ impl EventManager {
                             snapshot: best.frame.clone(),
                             bbox: Some(track.bbox),
                         });
-                        self.started_tracks.insert(track.id, now);
+                        if let Some(visit) = self.visits.get_mut(&id) {
+                            visit.restart(now);
+                        }
                     } else {
                         out.push(EventUpdate::Updated {
-                            key: self.key(EventSource::Track(track.id)),
-                            top_score: track.top_score(),
+                            key,
+                            top_score: track.top_score().max(visit.top_score()),
                             best: track.best().cloned(),
                         });
                     }
                 }
                 TrackEvent::Ended(track) => {
-                    if self.started_tracks.remove(&track.id).is_some() {
-                        out.push(EventUpdate::Ended {
-                            key: self.key(EventSource::Track(track.id)),
-                            ended_at: track.last_detected,
-                            top_score: track.top_score(),
-                            median_score: track.median_score(),
-                            crops: track.all_crops(),
-                            moved: track.travelled,
-                        });
+                    let id = self.visit_of(track.id);
+                    self.joined.remove(&track.id);
+                    let Some(visit) = self.visits.get_mut(&id) else {
+                        continue;
+                    };
+                    visit.open.retain(|&t| t != track.id);
+                    visit.absorb(&track);
+                    // The event goes on while any of its tracks is followed.
+                    if visit.open.is_empty()
+                        && let Some(visit) = self.visits.remove(&id)
+                    {
+                        out.push(visit.ended(self.key(EventSource::Track(id))));
                     }
                 }
             }
         }
         out
+    }
+
+    /// The event a track belongs to, by the id of the track that started it.
+    fn visit_of(&self, track: u64) -> u64 {
+        self.joined.get(&track).copied().unwrap_or(track)
+    }
+
+    /// A track that found again an object whose event is still open joins that event, so the
+    /// clip goes on to the new sighting instead of ending, and the sighting is not judged on
+    /// its own: an animal that turns up half hidden behind a snow bank hardly moves, and alone
+    /// it would be taken for a stump.
+    fn join(&mut self, track: &Track) -> Option<EventUpdate> {
+        let refound = track.refound?;
+        let id = self.visit_of(refound.id);
+        let key = self.key(EventSource::Track(id));
+        let visit = self.visits.get_mut(&id)?;
+        visit.open.push(track.id);
+        visit.moved |= refound.elsewhere;
+        self.joined.insert(track.id, id);
+        tracing::debug!(
+            event_track = id,
+            track = track.id,
+            "found again: same event"
+        );
+        Some(EventUpdate::Updated {
+            key,
+            top_score: track.top_score().max(visit.top_score()),
+            best: track.best().cloned(),
+        })
     }
 
     /// Handles the motion result of one frame. `objects_active` is true while the tracker has
@@ -360,6 +468,8 @@ mod tests {
         tracker: Tracker,
         events: EventManager,
         log: Vec<(i64, String)>,
+        /// Every event that ended: when it was last seen, and whether it moved.
+        ended: Vec<(DateTime<Utc>, bool)>,
     }
 
     impl Sim {
@@ -368,6 +478,7 @@ mod tests {
                 tracker: Tracker::new(&TrackingConfig::default(), 3),
                 events: EventManager::new("cam".into(), &Label::ALL, &MotionConfig::default()),
                 log: Vec::new(),
+                ended: Vec::new(),
             }
         }
 
@@ -380,6 +491,12 @@ mod tests {
                     .on_motion(t(ms), &f, motion, self.tracker.has_confirmed()),
             );
             for u in updates {
+                if let EventUpdate::Ended {
+                    ended_at, moved, ..
+                } = &u
+                {
+                    self.ended.push((*ended_at, *moved));
+                }
                 let name = match &u {
                     EventUpdate::Started { label, .. } => format!("start {label}"),
                     EventUpdate::Updated { .. } => continue,
@@ -534,6 +651,58 @@ mod tests {
             sim.step(i * 200, &[], &[]);
         }
         assert_eq!(sim.names(), vec!["start animal", "end track"]);
+    }
+
+    fn animal(x: f32, y: f32) -> Detection {
+        Detection {
+            label: Label::Animal,
+            raw_class: "animal".into(),
+            score: 0.8,
+            bbox: BBox::new(x, y, x + 0.04, y + 0.1),
+        }
+    }
+
+    /// A marten stops on the snow for a second, goes behind a snow bank, and shows half of
+    /// itself, hardly moving, a little higher up three seconds later: one event, which lasts
+    /// until the second sighting and counts as moving, though neither sighting did.
+    #[test]
+    fn an_animal_found_again_elsewhere_while_its_event_is_open_stays_one_event() {
+        let mut sim = Sim::new();
+        for i in 0..5 {
+            sim.step(i * 200, &[], &[animal(0.30, 0.83)]);
+        }
+        for i in 5..15 {
+            sim.step(i * 200, &[], &[]);
+        }
+        for i in 15..20 {
+            sim.step(i * 200, &[], &[animal(0.36, 0.72)]);
+        }
+        for i in 20..60 {
+            sim.step(i * 200, &[], &[]);
+        }
+        assert_eq!(sim.names(), vec!["start animal", "end track"]);
+        assert_eq!(sim.ended, vec![(t(19 * 200), true)]);
+    }
+
+    /// Two animals in view at the same time are two events: the second was not "found again".
+    #[test]
+    fn two_animals_seen_together_stay_two_events() {
+        let mut sim = Sim::new();
+        for i in 0..10 {
+            let dets = if i < 3 {
+                vec![animal(0.2, 0.5)]
+            } else {
+                vec![animal(0.2, 0.5), animal(0.7, 0.5)]
+            };
+            sim.step(i * 200, &[], &dets);
+        }
+        for i in 10..50 {
+            sim.step(i * 200, &[], &[]);
+        }
+        assert_eq!(
+            sim.names(),
+            vec!["start animal", "start animal", "end track", "end track"]
+        );
     }
 
     #[test]

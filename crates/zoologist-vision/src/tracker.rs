@@ -76,7 +76,21 @@ pub struct Track {
     still_since: DateTime<Utc>,
     /// A parked object: its event has ended and it starts no new ones until it moves.
     pub dormant: bool,
+    /// Set when the track is confirmed: the object the tracker lost just before, found again.
+    pub refound: Option<Refound>,
     last_update_sent: Option<DateTime<Utc>>,
+}
+
+/// A track of the same label that was lost when a new one was first seen, and has not been seen
+/// since: most likely the same animal, which went behind something or out of the detector's
+/// reach and turned up again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Refound {
+    /// The lost track.
+    pub id: u64,
+    /// The new track was first seen somewhere else than the lost one was last seen: the
+    /// object moved, even if neither track did on its own.
+    pub elsewhere: bool,
 }
 
 impl Track {
@@ -299,6 +313,7 @@ impl Tracker {
                 still_since: now,
                 // An object found where a parked one was is that object: no new event.
                 dormant: self.is_parked(det.label, &det.bbox, now),
+                refound: None,
                 last_update_sent: None,
             };
             self.next_id += 1;
@@ -309,7 +324,31 @@ impl Tracker {
             }
             self.tracks.push(track);
         }
+        for event in &mut events {
+            if let TrackEvent::Confirmed(track) = event {
+                track.refound = self.lost_before(track);
+            }
+        }
         events
+    }
+
+    /// A confirmed track of `track`'s label, still remembered, that was last detected before
+    /// `track` was first seen and not since: the object lost and now found again.
+    fn lost_before(&self, track: &Track) -> Option<Refound> {
+        self.tracks
+            .iter()
+            .filter(|o| {
+                o.id != track.id
+                    && o.label == track.label
+                    && o.confirmed
+                    && !o.dormant
+                    && o.last_detected < track.first_seen
+            })
+            .max_by_key(|o| o.last_detected)
+            .map(|o| Refound {
+                id: o.id,
+                elsewhere: o.bbox.iou(&track.bbox) < self.cfg.iou_match,
+            })
     }
 
     /// Ends tracks that have not been seen for too long. Call regularly even without frames.
@@ -618,7 +657,7 @@ fn crispness(frame: &Frame, bbox: &BBox) -> Option<f32> {
     Some((detail / n / (deviation + 4.0)) as f32)
 }
 
-fn median(values: &[f32]) -> f32 {
+pub(crate) fn median(values: &[f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
