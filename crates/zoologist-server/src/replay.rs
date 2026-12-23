@@ -225,12 +225,17 @@ impl ClipAnalyser {
                     top_score,
                     crops,
                     moved,
+                    became,
                     ..
                 } => {
                     let Some(&(i, bbox)) = open.get(&key) else {
                         continue;
                     };
                     let f = &mut found[i];
+                    if let Some(label) = became {
+                        f.label = label;
+                        f.note = Some("warm, no detector");
+                    }
                     f.duration_s =
                         Some((ended_at - start).num_milliseconds() as f64 / 1000.0 - f.start_s);
                     f.score = f.score.max(top_score);

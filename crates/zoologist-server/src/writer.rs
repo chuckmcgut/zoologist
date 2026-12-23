@@ -373,6 +373,7 @@ async fn handle(
             median_score,
             crops,
             moved,
+            became,
         } => {
             let Some(mut o) = open.remove(&key) else {
                 return Ok(());
@@ -383,7 +384,11 @@ async fn handle(
             let hub_clip = camera
                 .filter(|c| c.kind == CameraKind::HubClips)
                 .and_then(|_| hub_clips.find(camera_id, o.started_at));
+            if let Some(label) = became {
+                o.label = label;
+            }
             let mut patch = EventPatch {
+                label: became,
                 ended_at: Some(ended_at),
                 top_score: Some(top_score.max(o.top_score)),
                 median_score: Some(median_score),

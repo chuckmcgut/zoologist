@@ -17,7 +17,25 @@ use zoologist_vision::tracker::Tracker;
 /// What the other camera saw counts for this long: the two streams are not in step.
 const FRESH_MS: i64 = 1000;
 
-type Seen = Arc<Mutex<Option<(DateTime<Utc>, Vec<BBox>)>>>;
+/// What one camera sees.
+#[derive(Default)]
+struct View {
+    /// Where it sees an animal or something warm.
+    boxes: Option<(DateTime<Utc>, Vec<BBox>)>,
+    /// When it last saw a person or a moving vehicle.
+    people: Option<DateTime<Utc>>,
+}
+
+type Seen = Arc<Mutex<View>>;
+
+/// Whether `tracker` follows a person or a moving vehicle, seen in the frame at `now`.
+pub fn people(now: DateTime<Utc>, tracker: &Tracker) -> bool {
+    tracker.tracks().iter().any(|t| {
+        t.confirmed
+            && t.last_detected == now
+            && (t.label == Label::Person || (t.label == Label::Vehicle && t.travelled))
+    })
+}
 
 /// One camera's end of a link.
 #[derive(Clone)]
@@ -47,16 +65,29 @@ impl Link {
                 .map(|t| t.bbox)
                 .collect()
         };
-        if !boxes.is_empty() {
-            *self.ours.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, boxes));
+        let people = people(now, tracker);
+        if boxes.is_empty() && !people {
+            return;
         }
+        let mut ours = self.ours.lock().unwrap_or_else(|e| e.into_inner());
+        if !boxes.is_empty() {
+            ours.boxes = Some((now, boxes));
+        }
+        if people {
+            ours.people = Some(now);
+        }
+    }
+
+    /// When the other camera last saw a person or a moving vehicle.
+    pub fn people_seen(&self) -> Option<DateTime<Utc>> {
+        self.theirs.lock().unwrap_or_else(|e| e.into_inner()).people
     }
 
     /// Where the other camera sees something at `now`, in this camera's picture. Empty: nothing,
     /// or only outside this picture.
     pub fn seen(&self, now: DateTime<Utc>) -> Vec<BBox> {
         let theirs = self.theirs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((at, boxes)) = theirs.as_ref() else {
+        let Some((at, boxes)) = theirs.boxes.as_ref() else {
             return Vec::new();
         };
         if (now - *at).num_milliseconds().abs() > FRESH_MS {
@@ -181,7 +212,7 @@ mod tests {
         let back = place(&place(&b, &thermal.area), &colour.area);
         assert!((back.x1 - b.x1).abs() < 1e-5 && (back.y2 - b.y2).abs() < 1e-5);
         // Left of what the thermal side shows.
-        *colour.ours.lock().unwrap() = Some((Utc::now(), vec![BBox::new(0.0, 0.4, 0.1, 0.6)]));
+        colour.ours.lock().unwrap().boxes = Some((Utc::now(), vec![BBox::new(0.0, 0.4, 0.1, 0.6)]));
         assert!(thermal.seen(Utc::now()).is_empty());
     }
 }

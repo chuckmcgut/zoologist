@@ -185,6 +185,7 @@ pub fn merge_recording_events(updates: Vec<EventUpdate>, max_crops: usize) -> Ve
                         median_score,
                         crops,
                         moved: span.moved,
+                        became: None,
                     }
                 }
                 (u, _) => u,
@@ -799,6 +800,7 @@ mod tests {
                     vec![crop]
                 },
                 moved: true,
+                became: None,
             },
         ]
     }

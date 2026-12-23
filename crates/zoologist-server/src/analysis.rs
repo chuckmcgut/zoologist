@@ -90,7 +90,8 @@ pub fn spawn_analysis(
                 (config.recording.max_event_minutes * 60_000.0) as i64,
             );
             let mut events = EventManager::new(camera.id.clone(), &camera.labels, &motion_config)
-                .with_max_event_length(Some(max_event));
+                .with_max_event_length(Some(max_event))
+                .with_warm_motion(camera.warm_motion_only);
             let wants_objects = camera.labels.iter().any(|l| *l != Label::Motion);
             let mut look_every = chrono::Duration::milliseconds(
                 (config.inference.sharp_look_seconds * 1000.0) as i64,
@@ -298,7 +299,13 @@ pub fn spawn_analysis(
                     }
                 }
                 let mut ups = events.on_track_events(track_events);
+                if crate::linked::people(now, &tracker) {
+                    events.people_seen(now);
+                }
                 if let Some(link) = &link {
+                    if let Some(at) = link.people_seen() {
+                        events.people_seen(at);
+                    }
                     link.report(now, &boxes, &tracker);
                     ups.extend(events.linked(now, !linked.is_empty()));
                 }

@@ -15,6 +15,16 @@ use crate::tracker::{BestCrop, Track, TrackEvent, median};
 const MOTION_GAP_MS: i64 = 1000;
 /// A motion event ends after this long without motion.
 const MOTION_END_MS: i64 = 5000;
+/// Something warm is an animal when it moves this far, in diagonals of its own box...
+const WARM_TRAVEL: f32 = 0.5;
+/// ...or is this far down the picture: an animal may stand and feed. What is warm, high up and
+/// stays in place is the sun behind the trees.
+const WARM_GROUND: f32 = 0.5;
+/// Warm motion this close in time to a person or a moving vehicle is theirs. Much longer, and a
+/// deer taken for a person for a moment hides the next deer.
+const PEOPLE_NEAR_MS: i64 = 20_000;
+/// The detector class of motion on a thermal camera.
+pub const WARM_CLASS: &str = "warm";
 /// An animal's event stays open this long after a linked camera last saw something there.
 const LINKED_END_MS: i64 = 5000;
 /// But no longer than this after the camera itself last saw the animal.
@@ -61,8 +71,10 @@ pub enum EventUpdate {
         median_score: f32,
         /// Best crops for species classification (empty for motion events).
         crops: Vec<BestCrop>,
-        /// Whether the object ever moved (always true for motion events).
+        /// Whether the object ever moved (always true for plain motion).
         moved: bool,
+        /// What a motion event turned out to be, when that is more than motion.
+        became: Option<Label>,
     },
 }
 
@@ -150,6 +162,7 @@ impl Visit {
             median_score: median(&self.scores),
             crops: self.crops,
             moved: self.moved,
+            became: None,
         }
     }
 }
@@ -158,6 +171,37 @@ struct MotionEvent {
     id: u64,
     started_at: DateTime<Utc>,
     last_motion: DateTime<Utc>,
+}
+
+/// Where the largest warm spot was in each frame: its middle and the diagonal of its box.
+#[derive(Default)]
+struct WarmPath(Vec<(f32, f32, f32)>);
+
+impl WarmPath {
+    fn add(&mut self, b: &BBox) {
+        self.0.push((
+            (b.x1 + b.x2) / 2.0,
+            (b.y1 + b.y2) / 2.0,
+            b.width().hypot(b.height()),
+        ));
+    }
+
+    /// How far it went, in diagonals of its box, and how far down the picture it was. A few
+    /// frames in which another spot was the largest do not count.
+    fn travel_and_height(&self) -> (f32, f32) {
+        let share = |of: fn(&(f32, f32, f32)) -> f32, part: f32| {
+            let mut v: Vec<f32> = self.0.iter().map(of).collect();
+            v.sort_by(f32::total_cmp);
+            let last = v.len().saturating_sub(1);
+            v.get((last as f32 * part).round() as usize)
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let dx = share(|p| p.0, 0.95) - share(|p| p.0, 0.05);
+        let dy = share(|p| p.1, 0.95) - share(|p| p.1, 0.05);
+        let size = share(|p| p.2, 0.5).max(f32::EPSILON);
+        (dx.hypot(dy) / size, share(|p| p.1, 0.5))
+    }
 }
 
 /// Per-camera event logic.
@@ -181,6 +225,11 @@ pub struct EventManager {
     /// Frame with the most motion in the current run, for the snapshot.
     best_motion_frame: Option<(f32, Frame, BBox)>,
     active_motion: Option<MotionEvent>,
+    /// A thermal camera (`warm_motion_only`): its motion is an animal, unless it is the sun or
+    /// a person.
+    warm: bool,
+    warm_path: WarmPath,
+    last_people: Option<DateTime<Utc>>,
     cooldown_until: Option<DateTime<Utc>>,
     next_motion_id: u64,
 }
@@ -202,6 +251,9 @@ impl EventManager {
             last_motion_seen: None,
             best_motion_frame: None,
             active_motion: None,
+            warm: false,
+            warm_path: WarmPath::default(),
+            last_people: None,
             cooldown_until: None,
             next_motion_id: 1,
         }
@@ -400,6 +452,35 @@ impl EventManager {
         Some(visit.ended(self.key(EventSource::Track(id))))
     }
 
+    /// The camera only reports warm motion, which is then an animal unless something speaks
+    /// against it.
+    pub fn with_warm_motion(mut self, warm: bool) -> Self {
+        self.warm = warm;
+        self
+    }
+
+    /// A person or a moving vehicle is in view at `now`, here or on the linked camera.
+    pub fn people_seen(&mut self, now: DateTime<Utc>) {
+        self.last_people = self.last_people.max(Some(now));
+    }
+
+    /// What the motion event that started at `started_at` was, and whether it moved.
+    fn verdict(&mut self, started_at: DateTime<Utc>) -> (Option<Label>, bool) {
+        let path = std::mem::take(&mut self.warm_path);
+        let people = self
+            .last_people
+            .is_some_and(|t| t >= started_at - chrono::Duration::milliseconds(PEOPLE_NEAR_MS));
+        if !self.warm || people || !self.labels.contains(&Label::Animal) {
+            return (None, true);
+        }
+        let (travel, height) = path.travel_and_height();
+        let moved = travel >= WARM_TRAVEL;
+        (
+            (moved || height >= WARM_GROUND).then_some(Label::Animal),
+            moved,
+        )
+    }
+
     /// Handles the motion result of one frame. `objects_active` is true while the tracker has
     /// a confirmed track, in which case motion belongs to that object and makes no motion event.
     pub fn on_motion(
@@ -431,8 +512,14 @@ impl EventManager {
                 // A gap: this is a new run of motion.
                 self.motion_since = None;
                 self.best_motion_frame = None;
+                if self.active_motion.is_none() {
+                    self.warm_path = WarmPath::default();
+                }
             }
             self.last_motion_seen = Some(now);
+            if self.warm {
+                self.warm_path.add(&motion[0]);
+            }
             let area: f32 = motion.iter().map(BBox::area).sum();
             let union = motion.iter().skip(1).fold(motion[0], |acc, b| acc.union(b));
             if self
@@ -449,13 +536,15 @@ impl EventManager {
                 let (id, started_at) = (active.id, active.started_at);
                 if self.too_long(started_at, now) {
                     // End this part and go on with a new motion event, without a cooldown.
+                    let (became, moved) = self.verdict(started_at);
                     out.push(EventUpdate::Ended {
                         key: self.key(EventSource::Motion(id)),
                         ended_at: now,
                         top_score: 0.0,
                         median_score: 0.0,
                         crops: Vec::new(),
-                        moved: true,
+                        moved,
+                        became,
                     });
                     let id = self.next_motion_id;
                     self.next_motion_id += 1;
@@ -467,7 +556,7 @@ impl EventManager {
                     out.push(EventUpdate::Started {
                         key: self.key(EventSource::Motion(id)),
                         label: Label::Motion,
-                        raw_class: None,
+                        raw_class: self.motion_class(),
                         started_at: now,
                         score: 0.0,
                         snapshot: frame.clone(),
@@ -488,7 +577,7 @@ impl EventManager {
                 out.push(EventUpdate::Started {
                     key: self.key(EventSource::Motion(id)),
                     label: Label::Motion,
-                    raw_class: None,
+                    raw_class: self.motion_class(),
                     started_at: since,
                     score: 0.0,
                     snapshot,
@@ -505,9 +594,14 @@ impl EventManager {
         out
     }
 
+    fn motion_class(&self) -> Option<String> {
+        self.warm.then(|| WARM_CLASS.to_string())
+    }
+
     /// Ends a running motion event (also used at shutdown).
     pub fn end_motion(&mut self, now: DateTime<Utc>) -> Option<EventUpdate> {
         let active = self.active_motion.take()?;
+        let (became, moved) = self.verdict(active.started_at);
         self.motion_since = None;
         self.best_motion_frame = None;
         self.cooldown_until = Some(now + self.cooldown);
@@ -517,7 +611,8 @@ impl EventManager {
             top_score: 0.0,
             median_score: 0.0,
             crops: Vec::new(),
-            moved: true,
+            moved,
+            became,
         })
     }
 }
@@ -623,6 +718,56 @@ mod tests {
             sim.step(i * 200, &[], &[]);
         }
         assert_eq!(sim.names(), vec!["start person", "end track"]);
+    }
+
+    /// What a thermal camera makes of a warm spot of 0.05 by 0.05 whose middle is at `at(s)`,
+    /// s seconds in, for 10 seconds. `people`: a person was seen this many seconds before.
+    fn warm_spot(at: impl Fn(f32) -> (f32, f32), people: Option<i64>) -> (Option<Label>, bool) {
+        let mut events = EventManager::new("cam".into(), &Label::ALL, &MotionConfig::default())
+            .with_warm_motion(true);
+        if let Some(before) = people {
+            events.people_seen(t(-before * 1000));
+        }
+        let f = frame(0);
+        let mut out = Vec::new();
+        for i in 0..100i32 {
+            let s = i as f32 / 5.0;
+            let (x, y) = at(s);
+            let spot = BBox {
+                x1: x - 0.025,
+                y1: y - 0.025,
+                x2: x + 0.025,
+                y2: y + 0.025,
+            };
+            let motion: &[BBox] = if s < 10.0 { &[spot] } else { &[] };
+            out.extend(events.on_motion(t(i as i64 * 200), &f, motion, false));
+        }
+        assert!(
+            matches!(&out[0], EventUpdate::Started { raw_class: Some(c), .. } if c == WARM_CLASS)
+        );
+        match out.last() {
+            Some(EventUpdate::Ended { became, moved, .. }) => (*became, *moved),
+            other => panic!("no end: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn something_warm_that_moves_or_stands_on_the_ground_is_an_animal() {
+        let animal = Some(Label::Animal);
+        // Walks past; climbs a tree high up in the picture; stands and feeds.
+        assert_eq!(warm_spot(|s| (0.2 + s * 0.05, 0.7), None), (animal, true));
+        assert_eq!(warm_spot(|s| (0.2, 0.4 - s * 0.02), None), (animal, true));
+        assert_eq!(warm_spot(|_| (0.2, 0.7), None), (animal, false));
+        // The sun behind the trees, flickering a little and creeping on.
+        let sun = |s: f32| (0.2 + s * 0.001 + (s * 9.0).sin() * 0.004, 0.2);
+        assert_eq!(warm_spot(sun, None).0, None);
+    }
+
+    #[test]
+    fn something_warm_near_a_person_is_no_animal() {
+        let walks = |s: f32| (0.2 + s * 0.05, 0.7);
+        assert_eq!(warm_spot(walks, Some(10)).0, None);
+        assert_eq!(warm_spot(walks, Some(600)).0, Some(Label::Animal));
     }
 
     #[test]

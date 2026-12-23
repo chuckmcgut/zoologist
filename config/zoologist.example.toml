@@ -144,7 +144,9 @@ labels = ["person", "vehicle", "animal", "motion"]   # drop "motion" for a view 
 # motion_mask = [[0.0,0.0, 0.3,0.0, 0.3,0.08, 0.0,0.08]]   # e.g. the timestamp overlay
 # warm_motion_only = true        # a thermal camera with a colour scale (blue/purple = cold, red to
                                  # yellow and white = hot): only something warm that moves is motion.
-                                 # motion.motion_event_cooldown_seconds does not apply to it
+                                 # motion.motion_event_cooldown_seconds does not apply to it. What
+                                 # moves or stands on the ground is then stored as an animal, even
+                                 # when the detector does not know it
 # motion_contour_area = 0.0005   # this camera's own motion.contour_area. A warm_motion_only camera has so
                                  # little false motion that a marten up a tree can count
 # same_view_as = "thermal"       # another live camera that shows the same place (set it on one of the
