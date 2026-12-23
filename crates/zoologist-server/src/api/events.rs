@@ -50,6 +50,8 @@ pub async fn cameras(State(app): State<AppState>) -> Json<serde_json::Value> {
                 // Areas where motion is ignored: polygons as flat [x1, y1, x2, y2, …] lists, 0..1.
                 "motion_mask": c.motion_mask,
                 "hub": c.hub,
+                // Another camera that shows the same place: their events are one visit.
+                "same_view_as": c.same_view_as,
             })
         })
         .collect();

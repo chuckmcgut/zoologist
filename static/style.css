@@ -178,6 +178,8 @@ select, input[type="date"] {
 .tile .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .meta { color: var(--muted); font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile.new { animation: flash 2.5s ease-out; }
+.viewer-visit { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.viewer-visit [aria-pressed="true"] { border-color: var(--accent); font-weight: 600; }
 @keyframes flash { from { box-shadow: 0 0 0 3px var(--accent); } to { box-shadow: 0 0 0 0 transparent; } }
 
 .badge {
@@ -188,6 +190,7 @@ select, input[type="date"] {
 .badge.vehicle { background: var(--vehicle); color: #1d2521; }
 .badge.animal { background: var(--animal); }
 .badge.wrong-badge { top: auto; bottom: 6px; background: var(--bad); }
+.badge.visit-badge { top: auto; bottom: 6px; left: auto; right: 6px; }
 .badge.live-badge { left: auto; right: 6px; background: var(--live); color: #fff; animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .badge.live-badge, .tile.new { animation: none; } }

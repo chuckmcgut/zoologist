@@ -28,7 +28,8 @@ const state = {
   date: null,
   cameras: [], // from /cameras
   cameraNames: new Map(),
-  tiles: new Map(), // event id -> tile element
+  shown: new Set(), // ids of the events in the list
+  tiles: new Map(), // id of a visit's main event -> { signature, node }
   events: new Map(), // event id -> event JSON
   nextBeforeId: null,
   viewing: null, // event id shown in the viewer
@@ -140,6 +141,8 @@ function cameraName(id) {
 
 /// What an event is called: the species for animals, otherwise the label.
 function eventTitle(e) {
+  // A thermal camera's motion: something warm walked by, too small for the detector.
+  if (e.label === "animal" && !e.species && e.raw_class === "warm") return "Animal (by its warmth)";
   if (e.label === "animal") return e.species ? capitalise(e.species.common_name) : "Unidentified animal";
   return LABEL[e.label]?.name || e.label;
 }
@@ -356,7 +359,82 @@ function eventDuration(e) {
   return (end - new Date(e.started_at)) / 1000;
 }
 
-function tile(e) {
+// ---------- visits: the events of one animal, on one camera or on two that show the same place ----------
+
+const VISIT_GAP_MS = 60000;
+
+/// The cameras that show the same place as `id` share one key.
+function placeOf(id) {
+  const other = state.cameras.find((c) => c.id === id)?.same_view_as
+    || state.cameras.find((c) => c.same_view_as === id)?.id;
+  return other && other < id ? other : id;
+}
+
+/// People and vehicles come one by one; animals and motion may belong together.
+function canJoin(e) {
+  return e.label === "animal" || e.label === "motion";
+}
+
+/// The event that stands for a visit: named, then an animal the detector saw, then any animal.
+function visitRank(e) {
+  if (e.label !== "animal") return 0;
+  if (e.species) return 3 + e.species.score;
+  return e.raw_class === "warm" ? 1 : 2;
+}
+
+/// The events in the list as visits, newest first: `{ main, events }`, events oldest first.
+/// Two events within a minute of each other at one place are one visit, if one is an animal.
+function visits() {
+  const start = (e) => new Date(e.started_at).getTime();
+  const end = (e) => (e.ended_at ? new Date(e.ended_at).getTime() : Date.now());
+  const shown = [...state.shown].map((id) => state.events.get(id)).filter(Boolean);
+  const open = new Map(); // place -> the visit going on there
+  const all = [];
+  for (const e of shown.sort((a, b) => start(a) - start(b) || a.id - b.id)) {
+    const place = placeOf(e.camera_id);
+    const last = open.get(place);
+    if (last && canJoin(e) && start(e) - last.end <= VISIT_GAP_MS) {
+      last.events.push(e);
+      last.end = Math.max(last.end, end(e));
+    } else {
+      const visit = { events: [e], end: end(e) };
+      all.push(visit);
+      if (canJoin(e)) open.set(place, visit);
+    }
+  }
+  const out = [];
+  for (const { events } of all) {
+    // Only motion: that is wind, not a visit.
+    const groups = events.some((e) => e.label === "animal") ? [events] : events.map((e) => [e]);
+    for (const group of groups) {
+      const main = group.reduce((best, e) => (visitRank(e) > visitRank(best) ? e : best));
+      out.push({ main, events: group });
+    }
+  }
+  return out.sort((a, b) => Math.max(...b.events.map((e) => e.id)) - Math.max(...a.events.map((e) => e.id)));
+}
+
+/// Brings the list on the page in line with `state.shown`, touching only what changed.
+function arrange(newId = null) {
+  const grid = $("#events");
+  const tiles = new Map();
+  const nodes = visits().map(({ main, events }) => {
+    const signature = JSON.stringify([main, events.map((e) => [e.id, e.active])]);
+    const old = state.tiles.get(main.id);
+    const node = old?.signature === signature ? old.node : tile(main, events);
+    if (newId !== null && node !== old?.node && events.some((e) => e.id === newId)) node.classList.add("new");
+    tiles.set(main.id, { signature, node });
+    return node;
+  });
+  state.tiles = tiles;
+  for (const node of [...grid.children]) if (!nodes.includes(node)) node.remove();
+  nodes.forEach((node, i) => {
+    if (grid.children[i] !== node) grid.insertBefore(node, grid.children[i] || null);
+  });
+  $("#events-empty").hidden = nodes.length > 0;
+}
+
+function tile(e, visit = [e]) {
   const title = eventTitle(e);
   const l = LABEL[e.label];
   const pic = el("div", { class: "pic" });
@@ -368,28 +446,32 @@ function tile(e) {
     pic.append(el("span", { class: "noimg", "aria-hidden": "true" }, l?.icon || "?"));
   }
   pic.append(el("span", { class: `badge ${e.label}` }, `${l?.icon || ""} ${l?.name || e.label}`));
-  if (e.active) pic.append(el("span", { class: "badge live-badge" }, "LIVE"));
+  const active = visit.some((v) => v.active);
+  if (active) pic.append(el("span", { class: "badge live-badge" }, "LIVE"));
+  if (visit.length > 1) pic.append(el("span", { class: "badge visit-badge" }, `${visit.length} clips`));
   if (e.feedback) pic.append(el("span", { class: "badge wrong-badge" }, "✗ wrong"));
   const when = el("span", { class: "when", "data-iso": e.started_at }, fmt.relative(e.started_at));
-  const duration = e.active ? "ongoing" : fmt.duration(eventDuration(e));
+  const duration = active ? "ongoing" : fmt.duration(eventDuration(e));
+  const cameras = [...new Set([e, ...visit].map((v) => cameraName(v.camera_id)))].join(" + ");
   const what = `${title} on ${cameraName(e.camera_id)} at ${fmt.time(e.started_at)}`;
   const open = el(
     "button",
     {
       type: "button",
       class: "tile-open",
-      "aria-label": `${what}${e.active ? ", happening now" : ""}. Open`,
+      "aria-label": `${what}${active ? ", happening now" : ""}${visit.length > 1 ? `, ${visit.length} clips` : ""}. Open`,
       onclick: () => openViewer(e.id),
     },
     pic,
     el("span", { class: "body" },
       el("span", { class: "title" }, title),
-      el("span", { class: "meta" }, `${cameraName(e.camera_id)} · ${duration}`),
+      el("span", { class: "meta" }, `${cameras} · ${duration}`),
       el("span", { class: "meta" }, `${fmt.time(e.started_at)} · `, when)),
   );
   const node = el("div", { class: "tile", "data-id": e.id }, open);
-  // An event that is still going on cannot be deleted.
-  if (!e.active) {
+  // An event that is still going on cannot be deleted; the clips of a visit are deleted one by
+  // one, in the viewer.
+  if (!e.active && visit.length === 1) {
     const remove = el("button", { type: "button", class: "tile-delete", title: "Delete this event", "aria-label": `Delete ${what}` }, "×");
     remove.onclick = () => deleteClicked(remove, e.id, "Delete?", (text) => { remove.title = text || "Delete this event"; });
     node.append(remove);
@@ -441,32 +523,21 @@ async function deleteClicked(button, id, armedText, report) {
   if (state.events.has(id)) removeEvent(id);
 }
 
-/// Adds or replaces the tile of `e`. New live events go to the top; others keep their place.
+/// Adds or replaces `e` in the list.
 function putEvent(e, { live = false } = {}) {
   state.events.set(e.id, e);
-  if (state.viewing === e.id) renderViewer(e);
-  const existing = state.tiles.get(e.id);
-  if (!existing && !matchesFilters(e)) return;
-  const node = tile(e);
-  const grid = $("#events");
-  if (existing) {
-    existing.replaceWith(node);
-  } else if (live) {
-    node.classList.add("new");
-    grid.prepend(node);
-  } else {
-    grid.append(node);
+  if (state.shown.has(e.id) || matchesFilters(e)) {
+    state.shown.add(e.id);
+    arrange(live ? e.id : null);
   }
-  state.tiles.set(e.id, node);
-  $("#events-empty").hidden = state.tiles.size > 0;
+  if (state.viewing === e.id) renderViewer(e);
 }
 
 /// Takes an event that no longer exists out of the list (and closes it if it is open).
 function removeEvent(id) {
   state.events.delete(id);
-  state.tiles.get(id)?.remove();
-  state.tiles.delete(id);
-  $("#events-empty").hidden = state.tiles.size > 0;
+  state.shown.delete(id);
+  arrange();
   if (state.viewing === id) $("#viewer").close();
   scheduleChartRefresh();
 }
@@ -474,6 +545,7 @@ function removeEvent(id) {
 async function loadEvents(reset = true) {
   const more = $("#load-more");
   if (reset) {
+    state.shown.clear();
     state.tiles.clear();
     state.nextBeforeId = null;
     $("#events").replaceChildren();
@@ -488,7 +560,11 @@ async function loadEvents(reset = true) {
       window: state.window,
       wrong: state.wrong ? "true" : null,
     })}`);
-    for (const e of page.items) putEvent(e);
+    for (const e of page.items) {
+      state.events.set(e.id, e);
+      state.shown.add(e.id);
+    }
+    arrange();
     state.nextBeforeId = page.next_before_id;
     more.hidden = page.items.length < PAGE;
     const empty = $("#events-empty");
@@ -539,6 +615,25 @@ function setSpeciesFilter(species) {
 
 function tileOrder() {
   return [...document.querySelectorAll("#events .tile")].map((t) => Number(t.dataset.id));
+}
+
+/// The events of the visit that `id` belongs to, oldest first, and the event that stands for it.
+function visitOf(id) {
+  return visits().find((v) => v.events.some((e) => e.id === id)) || { main: { id }, events: [] };
+}
+
+/// One button per clip of the visit, in the viewer.
+function renderVisit(e) {
+  const { events } = visitOf(e.id);
+  const box = $("#viewer-visit");
+  box.hidden = events.length < 2;
+  box.replaceChildren(...(events.length < 2 ? [] : events.map((v) =>
+    el("button", {
+      type: "button",
+      class: "button",
+      "aria-pressed": String(v.id === e.id),
+      onclick: () => openViewer(v.id),
+    }, `${cameraName(v.camera_id)} ${fmt.time(v.started_at)} · ${v.active ? "ongoing" : fmt.duration(eventDuration(v))}`))));
 }
 
 async function openViewer(id) {
@@ -619,8 +714,9 @@ function renderViewer(e, fresh = false) {
     img.hidden = true;
   }
   renderFeedback(e);
+  renderVisit(e);
   const order = tileOrder();
-  const i = order.indexOf(e.id);
+  const i = order.indexOf(visitOf(e.id).main.id);
   $("#viewer-prev").disabled = i <= 0;
   $("#viewer-next").disabled = i < 0 || i >= order.length - 1;
 }
@@ -772,7 +868,7 @@ async function refreshViewer(id) {
 
 function stepViewer(delta) {
   const order = tileOrder();
-  const i = order.indexOf(state.viewing);
+  const i = order.indexOf(visitOf(state.viewing).main.id);
   const next = order[i + delta];
   if (i >= 0 && next !== undefined) openViewer(next);
 }
@@ -1180,7 +1276,7 @@ function connectStream() {
     try {
       const e = JSON.parse(event.data);
       showOnHubCamera(e);
-      putEvent(e, { live: kind === "started" && !state.tiles.has(e.id) });
+      putEvent(e, { live: kind === "started" && !state.shown.has(e.id) });
       scheduleChartRefresh();
     } catch (err) {
       console.warn("bad event", err);

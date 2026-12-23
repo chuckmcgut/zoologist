@@ -768,11 +768,61 @@ narrow one down.
 
 ## 49. 2026-12-23: No pause between motion events on a thermal camera
 
-- **Problem.** On the first day with decision 47, a deer walked past the NC200 50 s after another
-  animal. The thermal side saw it for half a minute and made no event: after a motion event, new motion
-  is ignored for `motion_event_cooldown_seconds` (120). That evening the pause hid the rest of a deer's visit.
+- **Problem.** A deer walked past a thermal camera 50 s after another animal. The camera saw it for half
+  a minute and made no event: after a motion event, new motion is ignored for
+  `motion_event_cooldown_seconds` (120). Another time the pause hid the rest of a deer's visit.
 - **Decision.** A `warm_motion_only` camera has no pause. It is meant for wind in branches, which do not
   count there.
 - **Checked** with `replay` on that footage: the second deer is now followed.
 - **The link of decision 47 works.** The colour side counted no motion for that deer. It found it only
   because the thermal side pointed its detector there.
+
+## 50. 2026-12-23: What is warm and moves is an animal
+
+- **Problem.** A small or distant animal on a thermal camera is a few warm pixels. The detector does not
+  know it, so it was filed as motion, between the sun and the wind. At night that camera is the only one
+  that sees anything.
+- **Decision.** When a motion event of a `warm_motion_only` camera ends, it becomes an animal if its
+  largest warm spot
+  - moved by at least half the diagonal of its own box, or
+  - was in the lower half of the picture, where an animal may stand and feed.
+
+  It stays motion if this camera or the linked one saw a person or a moving vehicle during it or in the
+  20 s before.
+- **Why these limits.** 156 thermal clips of one month were looked at by eye. What was not an animal was
+  the sun behind the trees (it stays high in the picture and drifts by at most 0.4 of its box), people
+  and vehicles.
+- **Checked** with `replay` on those clips: all 105 with an animal give an animal event, none with only
+  the sun does. The people and vehicles are told apart by what the detectors saw at the time: 20 s
+  catches all 10, and hides one deer that was taken for a person for a second.
+- **Limit.** Ground that flickers in hot summer sun has not been seen yet. Marking such an event as wrong
+  ("nothing") files the next ones at that spot as motion (`learn_from_marks`).
+- Such an event has the class `warm`, no score and no species.
+
+## 51. 2026-12-23: One visit, one entry
+
+- **Problem.** One deer in front of two linked cameras gave up to four entries in the list.
+- **Decision.** The page shows events as one entry when they are at one place (one camera, or two linked
+  with `same_view_as`), at most a minute apart, and at least one is an animal. The entry shows the
+  named event, else the one the detector saw. The viewer has a button for each clip.
+- The events are stored as before: marks, deletion, counts and the API work per event. People and
+  vehicles are never joined.
+
+## 52. 2026-12-23: Live cameras keep the small detector
+
+- **Question.** Would the 640 detector find more on a live camera, as it does in Hub recordings?
+- **Checked** with `eval` on the 27 cases of one 1280x720 live camera: 19 right with the 320 detector, 15
+  with the 640 one. It added people where there were none, lost two animals or vehicles, and still did not
+  find a deer 40 pixels wide.
+- **Decision.** No setting for it. The live pipeline already cuts out the area with motion, so the small
+  detector sees a small animal at full size.
+
+## 53. 2026-12-23: More pictures do not name more animals
+
+- **Question.** Animals that are found but not named are mostly small or blurred. Would more pictures of
+  each, or a more careful answer, help?
+- **Checked** with `eval` on 191 cases:
+  - 6 pictures per animal instead of 3 (`max_crops_per_event`): the same answers in every case.
+  - a "probably" name for an animal that moved, leaving out the class "blank": no animal was named that
+    was not before; two clips of people got a "mammal".
+- **Decision.** Neither. The limit is the number of pixels, not the number of pictures.
