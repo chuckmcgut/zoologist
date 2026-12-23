@@ -536,6 +536,10 @@ impl Config {
         if let Some(area) = camera.motion_contour_area {
             motion.contour_area = area;
         }
+        if camera.warm_motion_only {
+            // The pause is for wind in branches. Something warm is the next animal, or the same one.
+            motion.motion_event_cooldown_seconds = 0.0;
+        }
         motion
     }
 
@@ -1085,6 +1089,13 @@ mod tests {
         camera(&mut config, &id).motion_contour_area = Some(0.0005);
         assert_eq!(config.motion_for(&config.cameras[0]).contour_area, 0.0005);
         assert_eq!(problems(&config), Vec::<String>::new());
+        assert!(config.motion.motion_event_cooldown_seconds > 0.0);
+        camera(&mut config, &id).warm_motion_only = true;
+        let motion = config.motion_for(&config.cameras[0]);
+        assert_eq!(
+            motion.motion_event_cooldown_seconds, 0.0,
+            "no pause for warm motion"
+        );
         camera(&mut config, &id).motion_contour_area = Some(2.0);
         assert_problem(&config, "motion_contour_area");
     }

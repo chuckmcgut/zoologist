@@ -765,3 +765,14 @@ narrow one down.
 - **Cost.** One more download. Both passes together take 20 to 60 s on the M1 for a recording without an
   animal, up to 2 minutes with one, behind the live cameras.
 - **Tool.** `hub-test --at` with `--channel` also fetches old recordings of a camera that is offline.
+
+## 49. 2026-12-23: No pause between motion events on a thermal camera
+
+- **Problem.** On the first day with decision 47, a deer walked past the NC200 50 s after another
+  animal. The thermal side saw it for half a minute and made no event: after a motion event, new motion
+  is ignored for `motion_event_cooldown_seconds` (120). That evening the pause hid the rest of a deer's visit.
+- **Decision.** A `warm_motion_only` camera has no pause. It is meant for wind in branches, which do not
+  count there.
+- **Checked** with `replay` on that footage: the second deer is now followed.
+- **The link of decision 47 works.** The colour side counted no motion for that deer. It found it only
+  because the thermal side pointed its detector there.
