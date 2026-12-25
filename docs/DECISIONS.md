@@ -826,3 +826,13 @@ narrow one down.
   - a "probably" name for an animal that moved, leaving out the class "blank": no animal was named that
     was not before; two clips of people got a "mammal".
 - **Decision.** Neither. The limit is the number of pixels, not the number of pictures.
+
+## 54. 2026-12-24: Newer ffmpeg, and a container with fewer rights
+
+- **ffmpeg 7.1.6** replaces 7.1.1 in the `-ffmpeg` image (decision 42): the 7.1 branch, with its fixes since
+  March 2025. Same source and build options, checked against its SHA-256.
+- **The container** in `docker-compose.yml` has a read-only system, no Linux capabilities, no way to gain
+  new privileges and at most 512 processes and threads. Only `/data` can be written, and a small `/tmp`
+  in memory.
+- **Packages** were updated to their newest compatible versions. Not taken, as they are breaking versions:
+  redb 5 (the database), h264-reader 0.10, aes 0.9 and cfb-mode 0.9.

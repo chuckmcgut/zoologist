@@ -44,8 +44,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD ["/usr/local/bin/
 # H.264 decoding on a pipe ([video] decoder = "ffmpeg"). LGPL build (no GPL or non-free parts);
 # its source is the release archive below. It needs only glibc, which the distroless image has.
 FROM debian:bookworm-slim AS ffmpeg
-ARG FFMPEG_VERSION=7.1.1
-ARG FFMPEG_SHA256=f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d
+ARG FFMPEG_VERSION=7.1.6
+ARG FFMPEG_SHA256=49aad8687dbbe198ddedff319716fc6e2bbff34e8ed20b633c6ff174abaabc90
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl gcc make nasm libc6-dev \
     && rm -rf /var/lib/apt/lists/*

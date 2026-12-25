@@ -23,6 +23,12 @@ services:
     #   args: { TARGET_CPU: x86-64-v3 }   # a little faster on an AVX2 CPU; the image then needs AVX2
     restart: unless-stopped
     init: true
+    # Zoologist writes only to /data and needs no special rights.
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
     ports: ["8090:8090"]
     environment:
       TZ: "America/Chicago"      # log times only; events use [station] timezone
