@@ -34,7 +34,7 @@ pub fn free_space(path: &Path) -> u64 {
 /// Fraction (0..1) of the file system holding `path` that is free, if known.
 pub fn free_fraction(path: &Path) -> Option<f64> {
     let s = rustix::fs::statvfs(path).ok()?;
-    (s.f_blocks > 0).then(|| s.f_bavail as f64 / s.f_blocks as f64)
+    (s.f_blocks > 0).then_some(s.f_bavail as f64 / s.f_blocks as f64)
 }
 
 /// Measures the data directory now.

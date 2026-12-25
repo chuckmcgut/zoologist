@@ -62,8 +62,6 @@ rusty_h264-decoder = { version = "0.16", default-features = false, features = ["
 tract-onnx = "0.23"
 fast_image_resize = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-imageproc = { version = "0.27", default-features = false }
-ab_glyph = "0.2"
 
 # Reolink Hub login (digest + AES-128-CFB, pure-Rust RustCrypto crates)
 md-5 = "0.10"
