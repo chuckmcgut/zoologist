@@ -17,9 +17,14 @@ const MOTION_GAP_MS: i64 = 1000;
 const MOTION_END_MS: i64 = 5000;
 /// Something warm is an animal when it moves this far, in diagonals of its own box...
 const WARM_TRAVEL: f32 = 0.5;
-/// ...or is this far down the picture: an animal may stand and feed. What is warm, high up and
-/// stays in place is the sun behind the trees.
-const WARM_GROUND: f32 = 0.5;
+/// ...or is this far down the picture: an animal may stand and feed. What is warm, higher up and
+/// stays in place is the sun behind the trees or on their trunks.
+const WARM_GROUND: f32 = 0.64;
+/// A step from one frame to the next longer than this, in diagonals of the box, is no movement:
+/// another spot became the largest.
+const WARM_JUMP: f32 = 1.0;
+/// Fewer frames than this at one spot say nothing about movement.
+const WARM_LEG_FRAMES: usize = 5;
 /// Warm motion this close in time to a person or a moving vehicle is theirs. Much longer, and a
 /// deer taken for a person for a moment hides the next deer.
 const PEOPLE_NEAR_MS: i64 = 20_000;
@@ -187,20 +192,29 @@ impl WarmPath {
     }
 
     /// How far it went, in diagonals of its box, and how far down the picture it was. A few
-    /// frames in which another spot was the largest do not count.
+    /// frames in which another spot was the largest do not count, nor does the way there: the sun
+    /// on two trunks makes the largest spot jump between them.
     fn travel_and_height(&self) -> (f32, f32) {
-        let share = |of: fn(&(f32, f32, f32)) -> f32, part: f32| {
-            let mut v: Vec<f32> = self.0.iter().map(of).collect();
+        let share = |path: &[(f32, f32, f32)], of: fn(&(f32, f32, f32)) -> f32, part: f32| {
+            let mut v: Vec<f32> = path.iter().map(of).collect();
             v.sort_by(f32::total_cmp);
             let last = v.len().saturating_sub(1);
             v.get((last as f32 * part).round() as usize)
                 .copied()
                 .unwrap_or(0.0)
         };
-        let dx = share(|p| p.0, 0.95) - share(|p| p.0, 0.05);
-        let dy = share(|p| p.1, 0.95) - share(|p| p.1, 0.05);
-        let size = share(|p| p.2, 0.5).max(f32::EPSILON);
-        (dx.hypot(dy) / size, share(|p| p.1, 0.5))
+        let size = share(&self.0, |p| p.2, 0.5).max(f32::EPSILON);
+        let travel = self
+            .0
+            .chunk_by(|a, b| (b.0 - a.0).hypot(b.1 - a.1) <= WARM_JUMP * size)
+            .filter(|leg| leg.len() >= WARM_LEG_FRAMES)
+            .map(|leg| {
+                let dx = share(leg, |p| p.0, 0.95) - share(leg, |p| p.0, 0.05);
+                let dy = share(leg, |p| p.1, 0.95) - share(leg, |p| p.1, 0.05);
+                dx.hypot(dy) / size
+            })
+            .fold(0.0, f32::max);
+        (travel, share(&self.0, |p| p.1, 0.5))
     }
 }
 
@@ -761,6 +775,11 @@ mod tests {
         // The sun behind the trees, flickering a little and creeping on.
         let sun = |s: f32| (0.2 + s * 0.001 + (s * 9.0).sin() * 0.004, 0.2);
         assert_eq!(warm_spot(sun, None).0, None);
+        // The sun on a trunk, below the middle of the picture.
+        assert_eq!(warm_spot(|_| (0.56, 0.6), None).0, None);
+        // The sun on two trunks: now one is the largest spot, now the other.
+        let trunks = |s: f32| (if s as i32 % 4 < 2 { 0.15 } else { 0.56 }, 0.57);
+        assert_eq!(warm_spot(trunks, None).0, None);
     }
 
     #[test]

@@ -836,3 +836,20 @@ narrow one down.
   in memory.
 - **Packages** were updated to their newest compatible versions. Not taken, as they are breaking versions:
   redb 5 (the database), h264-reader 0.10, aes 0.9 and cfb-mode 0.9.
+
+## 55. 2026-12-26: The sun on a tree trunk is no animal
+
+- **Problem.** On a freezing, sunny morning the trunks were the warmest thing a thermal camera saw. They
+  stand just below the middle of the picture, so each cloud that passed made an "animal" (decision 50).
+- **Decision.**
+  - Something warm that stays in place is an animal from 0.64 of the way down the picture, not from half.
+  - When the largest warm spot jumps by more than the diagonal of its box from one frame to the next,
+    another spot became the largest. Movement is measured between such jumps, not across them: the sun on
+    two trunks had counted as an animal going back and forth.
+- **Why 0.64.** In the 105 animal clips of decision 50 the warm spot was at 0.66 or lower; the trunks are at
+  0.55 to 0.60.
+- **Checked** with `replay` on the thermal test clips and the new ones: every animal is still found, the
+  three trunk clips long enough to replay are motion.
+- **Limit.** The numbers fit one camera's view. An animal that stands still higher up is filed as motion
+  unless the detector knows it. Ground warmed by the sun, low in the picture, still counts as an animal:
+  mark it as wrong ("nothing") there.
